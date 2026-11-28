@@ -2119,7 +2119,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             if (_window.SizeToContent != _preDragAvSizeMode) _window.SizeToContent = _preDragAvSizeMode;
             try { ApplyWindowLayer(); } catch (Exception ex) { _logger.LogDebug(ex, "拖拽结束 ApplyWindowLayer 出错，忽略。"); }
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
-            if (ResolveMaterialAv() == 3 && _window.IsVisible) _ = RefreshGlassBackdropAvAsync();
+            if (FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv()) && _window.IsVisible)
+                _ = RefreshGlassBackdropAvAsync();
             _settings.FloatingSchedulePositionX = _window.Position.X;
             _settings.FloatingSchedulePositionY = _window.Position.Y;
             ScheduleEdgeEvalAv();
@@ -4789,8 +4790,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     /// </summary>
     private void PublishModelAv(FloatScheduleRenderModel model)
     {
-        // 离开液态玻璃（方案2 采样）→ 归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
-        if (ResolveMaterialAv() != 3) _glassAv.ReleaseCaptureExclusion();
+        // 离开抓屏材质（液态玻璃 / Win10 近似云母·亚克力）→ 归还采样期间的排除捕获。
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv())) _glassAv.ReleaseCaptureExclusion();
         // 独立进程模式优先：进程内窗口对象可能仍存活（Connected 后只 Hide 未销毁），不能再走进程内渲染。
         // 仅在 IndependentRequested（含子进程尚未连上的启动阶段）时缓存模型，连上后由 Init 补发；
         // 子进程失败回退进程内时 IndependentRequested 为 false，仍走下方进程内渲染。
@@ -4807,7 +4808,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             FloatScheduleRenderer.ApplyCardStyle(_containerBorder, model);
             var (root, refs) = FloatScheduleRenderer.Build(model);
             int matAv = ResolveMaterialAv();
-            if (matAv == 3) StartGlassTimerAv();   // 液态玻璃：确保背景采样定时器在跑（低频 2fps）
+            if (FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(matAv)) StartGlassTimerAv();   // 液态玻璃 / Win10 近似材质：确保抓屏定时器在跑
             // 高级外观：按材质装配卡片背景层（云母/亚克力/液态玻璃/古卷/自定义图片；实验材质未开实验性功能时回退半透明）
             FloatScheduleMaterialApplier.Apply(
                 _containerBorder,
@@ -4817,7 +4818,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 model.CardBackgroundArgb,
                 _settings.FloatingScheduleCustomBackgroundPath,
                 root,
-                osBackdrop: matAv == 1 || matAv == 2,   // 云母走窗口级系统背板；亚克力走系统亚克力；液态玻璃走自绘"折射"管线（刻意不启用系统模糊）
+                // Win11 云母/亚克力走系统背板；Win10 一律抓屏自绘近似，避免系统背板盖掉桌面（Issue #14）
+                osBackdrop: FloatingScheduleMaterialCompat.UseSystemBackdrop(matAv),
                 // 内容内边距内移（材质层需铺满整卡，避免非半透明材质出现空心边框）
                 contentPadding: new Thickness(_settings.FloatingScheduleMarginLeft, _settings.FloatingScheduleMarginTop, _settings.FloatingScheduleMarginRight, _settings.FloatingScheduleMarginBottom),
                 backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3);
@@ -4951,15 +4953,19 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _glassTimerAv.Tick += (_, _) =>
         {
             _glassTimerAv.Interval = GlassIntervalAv();   // 采样率设置变更后热跟随（无需重启）
-            if (ResolveMaterialAv() == 3 && _window != null && _window.IsVisible)
+            if (FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv()) && _window != null && _window.IsVisible)
                 _ = RefreshGlassBackdropAvAsync();
         };
         _glassTimerAv.Start();
     }
 
-    // 采样率 → 定时器间隔（Hz 1~60）
+    // 采样率 → 定时器间隔（Hz 1~60）。Win10 云母/亚克力近似最多 4Hz，省去无意义的高频抓屏。
     TimeSpan GlassIntervalAv()
-        => TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(_settings.FloatingScheduleGlassSampleRateHz, 1, 60));
+    {
+        double hz = Math.Clamp(_settings.FloatingScheduleGlassSampleRateHz, 1, 60);
+        if (_settings.FloatingScheduleMaterial != FloatingScheduleMaterialType.LiquidGlass) hz = Math.Min(hz, 4);
+        return TimeSpan.FromMilliseconds(1000.0 / hz);
+    }
 
     // ===== 【拖动位移帧 ↔ 渲染帧同步】把"窗口位置 + 玻璃背景"的提交挂到 Avalonia 的渲染帧上 =====
     //   背景抖动根因：位置由 Win32 SetWindowPos 即时提交、背景由 Avalonia 渲染管线提交 —— 两者提交时刻毫无关系，
@@ -5087,14 +5093,17 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try { p?.Stop(); } catch { }
     }
 
-    // 卡片背景层：每次 Apply 返回新的 Border（底层位图/画笔由 _glassAv 复用），无内容时 null 走近似边缘光
+    // 卡片背景层：每次 Apply 返回新的 Border（底层位图/画笔由 _glassAv 复用），无内容时 null 走近似边缘光。
+    // Win10 云母/亚克力近似与液态玻璃共用抓屏背景层。
     Border? GlassBackdropLayerAv()
-        => ResolveMaterialAv() == 3 ? _glassAv.TakeLayer(_settings.FloatingScheduleCornerRadius) : null;
+        => FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv())
+            ? _glassAv.TakeLayer(_settings.FloatingScheduleCornerRadius)
+            : null;
 
     async Task RefreshGlassBackdropAvAsync()
     {
         if (_glassBusyAv || _window == null || _containerBorder == null) return;
-        if (ResolveMaterialAv() != 3 || !_window.IsVisible) return;
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv()) || !_window.IsVisible) return;
         IntPtr hwnd;
         try { hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero; } catch { return; }
         if (hwnd == IntPtr.Zero) return;
@@ -5111,7 +5120,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             // 抓帧 + 逐像素折射放后台线程（纯计算，不碰 UI 对象）；抓帧不再改动窗口捕获亲和性。
             // 每次都抓窗口**当前**所占区域 → 折射边缘与窗口位置严格对齐（不再有外扩取材/GPU 平移）。
-            await Task.Run(() => _glassAv.CaptureAndRefract(hwnd, w, h, cornerPx));
+            int mat = ResolveMaterialAv();
+            await Task.Run(() =>
+            {
+                if (mat == 3) _glassAv.CaptureAndRefract(hwnd, w, h, cornerPx);
+                else _glassAv.CaptureRaw(hwnd, w, h);   // Win10 云母/亚克力：原始桌面 + UI 层模糊
+            });
             // 只原位更新位图并就地换背景；绝不 PublishModelAv（那会重建整棵可视树）
             // 【垂直同步】拖动中：换图交给节拍器，与"窗口位置"落在同一合成帧（否则换图那一帧仍会错位一帧）。
             //   首次就绪（还没有内容）仍直接提交：它需要立即触发 NeedsApply → 重套一次材质。
@@ -5128,12 +5142,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// 高级外观：按当前材质联动窗口透明级别。
-    /// 云母(1) 走窗口级系统云母背板（WindowTransparencyLevel.Mica；Win11 有，Win10 回退 AcrylicBlur 亚克力模糊）；
-    /// 亚克力(2) 走系统合成材质（ExperimentalAcrylicBorder），需要 TransparencyLevelHint 含 AcrylicBlur/Blur
-    ///   才能让系统采样到桌面背景做模糊；
-    /// 液态玻璃(3) 刻意保持纯 Transparent —— Apple 取向是"透镜折射而非模糊"，背景保持清晰；
-    /// 其余材质同样纯 Transparent（保证卡片圆角外真透明、无系统模糊）。
+    /// 高级外观：按当前材质与系统能力联动窗口透明级别。
+    /// Win11：云母/亚克力使用系统背板；Win10（Issue #14）：一律普通 Transparent，
+    /// 系统背板会盖掉无重定向位图透明窗的桌面区域，材质改由抓屏层自绘近似。
     /// </summary>
     private void ApplyWindowTransparencyAv()
     {
@@ -5141,16 +5152,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             if (_window == null) return;
             int m = ResolveMaterialAv();
-            int mode = (m == 1 || m == 2) ? m : 0;   // 1=云母(Mica) 2=亚克力(AcrylicBlur) 0=纯透明
+            int mode = FloatingScheduleMaterialCompat.UseSystemBackdrop(m) ? m : 0;
             if (mode == _lastTransparencyModeAv) return;   // 透明级别未变则跳过（该属性会触发平台调用）
             _lastTransparencyModeAv = mode;
-            _window.TransparencyLevelHint = mode switch
-            {
-                // 云母：优先系统云母背板；Win11 以下无云母 → 回退亚克力模糊保底观感
-                1 => new[] { WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
-                2 => new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
-                _ => new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
-            };
+            _window.TransparencyLevelHint = FloatingScheduleMaterialCompat.TransparencyHints(m);
         }
         catch (Exception ex) { _logger.LogDebug(ex, "ApplyWindowTransparencyAv 异常（忽略）"); }
     }

@@ -192,6 +192,17 @@ public sealed class FloatScheduleGlassBackdrop
     /// 桌面内容与上次相同则直接返回 false（常态几乎零开销）。
     /// </summary>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx)
+        => CaptureAndProcess(hwnd, w, h, cornerPx, refract: true);
+
+    /// <summary>
+    /// 【Win10 云母/亚克力近似】只抓卡片背后的原始桌面像素，不做液态玻璃折射；
+    /// 模糊由材质层（FloatScheduleMaterialApplier.PrepareBackdrop 的 BlurEffect）完成。
+    /// 抓帧仍复用与折射完全相同的后端/排除逻辑，避免自拍黑块。
+    /// </summary>
+    public bool CaptureRaw(IntPtr hwnd, int w, int h)
+        => CaptureAndProcess(hwnd, w, h, 0, refract: false);
+
+    bool CaptureAndProcess(IntPtr hwnd, int w, int h, double cornerPx, bool refract)
     {
         if (w < 4 || h < 4) return false;
         if (!FloatScheduleScreenCapture.TryGetWindowOrigin(hwnd, out int ox, out int oy)) return false;
@@ -334,9 +345,17 @@ public sealed class FloatScheduleGlassBackdrop
                 // GDI 抓到即视为新帧，窗口采集每次都要重折射（卡片位置变化会改变裁剪区域）。
                 if (!newFrame && _brush != null) return false;
 
-                // cf78b44：pad=0、卡片铺满整幅；keepOutsidePixels=true 让圆角外的像素保持抓到的桌面
-                // （圆角裁剪由承载 Border 的 CornerRadius 负责）。
-                FloatScheduleScreenCapture.RefractForCard(_src!, _dst!, w, h, cornerPx, 0, 0, w, h, true);
+                if (refract)
+                {
+                    // cf78b44：pad=0、卡片铺满整幅；keepOutsidePixels=true 让圆角外的像素保持抓到的桌面
+                    // （圆角裁剪由承载 Border 的 CornerRadius 负责）。
+                    FloatScheduleScreenCapture.RefractForCard(_src!, _dst!, w, h, cornerPx, 0, 0, w, h, true);
+                }
+                else
+                {
+                    // Win10 近似云母/亚克力：保留原始背景，模糊交给 UI 层的 BlurEffect。
+                    Buffer.BlockCopy(_src!, 0, _dst!, 0, w * h * 4);
+                }
                 _dirty = true;
                 return true;
         }

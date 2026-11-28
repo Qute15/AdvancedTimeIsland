@@ -147,14 +147,20 @@ internal sealed class FloatScheduleChildWindow : Window
         _glassTimer.Tick += (_, _) =>
         {
             _glassTimer.Interval = GlassInterval();   // 采样率设置变更后热跟随（无需重启）
-            if (_snap.Material == 3 && _hostVisible) _ = RefreshGlassBackdropAsync();
+            if (FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(_snap.Material) && _hostVisible)
+                _ = RefreshGlassBackdropAsync();
         };
         _glassTimer.Start();
     }
 
-    // 采样率 → 定时器间隔（Hz 1~60；越高越跟手，抓屏 + 折射 CPU 开销随之上升）
+    // 采样率 → 定时器间隔（Hz 1~60；越高越跟手，抓屏 + 折射 CPU 开销随之上升）。
+    // Win10 云母/亚克力近似只需跟着壁纸/窗口位置变化重绘，4Hz 足够，避免无意义的高频抓屏。
     TimeSpan GlassInterval()
-        => TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(_snap.GlassSampleRateHz, 1, 60));
+    {
+        double hz = Math.Clamp(_snap.GlassSampleRateHz, 1, 60);
+        if (_snap.Material != 3) hz = Math.Min(hz, 4);
+        return TimeSpan.FromMilliseconds(1000.0 / hz);
+    }
 
     // ===== 【拖动位移帧 ↔ 渲染帧同步】把"窗口位置 + 玻璃背景"的提交挂到 Avalonia 的渲染帧上 =====
     //   背景抖动根因：位置由 Win32 SetWindowPos 即时提交、背景由 Avalonia 渲染管线提交 —— 两者提交时刻毫无关系，
@@ -273,12 +279,16 @@ internal sealed class FloatScheduleChildWindow : Window
         try { p?.Stop(); } catch { }
     }
 
-    // 卡片背景层：每次 Apply 返回新的 Border（底层位图/画笔由 _glass 复用），无内容时返回 null 走近似边缘光
-    Border? GlassBackdropLayer() => _snap.Material == 3 ? _glass.TakeLayer(_snap.CornerRadius) : null;
+    // 卡片背景层：每次 Apply 返回新的 Border（底层位图/画笔由 _glass 复用），无内容时返回 null 走近似边缘光。
+    // Win10 的云母/亚克力与液态玻璃共用这条抓屏层，只是模糊/着色由材质层决定。
+    Border? GlassBackdropLayer()
+        => FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(_snap.Material)
+            ? _glass.TakeLayer(_snap.CornerRadius)
+            : null;
 
     async Task RefreshGlassBackdropAsync()
     {
-        if (_glassBusy || _snap.Material != 3 || !_hostVisible) return;
+        if (_glassBusy || !FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(_snap.Material) || !_hostVisible) return;
         var hwnd = Hwnd;
         if (hwnd == IntPtr.Zero) return;
         var size = _card.Bounds.Size;
@@ -294,7 +304,11 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             // 抓帧 + 逐像素折射放后台线程（纯计算，不碰 UI 对象）；抓帧不再改动窗口捕获亲和性。
             // 每次都抓窗口**当前**所占区域 → 折射边缘与窗口位置严格对齐（不再有外扩取材/GPU 平移）。
-            await Task.Run(() => _glass.CaptureAndRefract(hwnd, w, h, cornerPx));
+            await Task.Run(() =>
+            {
+                if (_snap.Material == 3) _glass.CaptureAndRefract(hwnd, w, h, cornerPx);
+                else _glass.CaptureRaw(hwnd, w, h);   // Win10 云母/亚克力：原始桌面 + UI 层模糊
+            });
             // 只原位更新位图并就地换背景；绝不调用 RenderModel（那会重建整棵可视树）
             // 【垂直同步】拖动中：换图交给节拍器，与"窗口位置"落在同一合成帧（否则换图那一帧仍会错位一帧）。
             //   首次就绪（还没有内容）仍直接提交：它需要立即触发 NeedsApply → 重套一次材质。
@@ -560,8 +574,8 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         var prev = _snap;
         _snap = s;
-        // 离开液态玻璃（方案2 采样）→ 归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
-        if (s.Material != 3) _glass.ReleaseCaptureExclusion();
+        // 离开抓屏材质（液态玻璃 / Win10 近似云母·亚克力）→ 归还采样期间的排除捕获。
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(s.Material)) _glass.ReleaseCaptureExclusion();
         Program.FollowHostLifetime = s.FollowHostLifetime;   // 热更新（看门狗触发时读最新值）
 
         // 【修复：重启时位置被重置（根因一）】必须在**第一次收到任意设置快照**时应用位置，
@@ -625,23 +639,14 @@ internal sealed class FloatScheduleChildWindow : Window
     }
 
     /// <summary>
-    /// 高级外观：按当前材质联动窗口透明级别。
-    /// 云母(1) 走窗口级系统云母背板（WindowTransparencyLevel.Mica；Win11 有，Win10 回退 AcrylicBlur 亚克力模糊）；
-    /// 亚克力(2) 走系统合成材质（ExperimentalAcrylicBorder），需 TransparencyLevelHint 含 AcrylicBlur/Blur；
-    /// 液态玻璃(3) 刻意保持纯 Transparent（Apple 取向"折射而非模糊"，背景保持清晰）；其余同样纯 Transparent。
+    /// 高级外观：按当前材质与系统能力联动窗口透明级别。
+    /// Win11：云母/亚克力交给系统背板；Win10：一律普通 Transparent，材质由抓屏层自绘近似（Issue #14）。
     /// </summary>
     void ApplyTransparency()
     {
         try
         {
-            int m = _snap.Material;
-            TransparencyLevelHint = m switch
-            {
-                // 云母：优先系统云母背板；Win11 以下无云母 → 回退亚克力模糊保底观感
-                1 => new[] { WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
-                2 => new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
-                _ => new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
-            };
+            TransparencyLevelHint = FloatingScheduleMaterialCompat.TransparencyHints(_snap.Material);
         }
         catch { }
     }
@@ -1936,11 +1941,12 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         FloatScheduleRenderer.ApplyCardStyle(_card, model);
         var (root, refs) = FloatScheduleRenderer.Build(model);
-        // 高级外观：材质/圆角/边距（卡片级，与进程内同源）；真实悬浮窗为透明窗口 → 走系统亚克力路径
+        // 高级外观：材质/圆角/边距（卡片级，与进程内同源）。
+        // Win11 云母/亚克力走系统背板；Win10 走抓屏自绘近似（Issue #14）；液态玻璃始终自绘折射。
         // 内容内边距内移（材质层铺满整卡，避免非半透明材质出现空心边框）
         FloatScheduleMaterialApplier.Apply(_card, _snap.Material, _snap.MaterialIntensity, _snap.CornerRadius,
             model.CardBackgroundArgb, _snap.CustomBackgroundPath, root,
-            osBackdrop: _snap.Material == 1 || _snap.Material == 2,   // 云母走窗口级系统背板；亚克力走系统亚克力；液态玻璃走自绘"折射"
+            osBackdrop: FloatingScheduleMaterialCompat.UseSystemBackdrop(_snap.Material),
             contentPadding: new Thickness(_snap.MarginLeft, _snap.MarginTop, _snap.MarginRight, _snap.MarginBottom),
             backdropLayer: GlassBackdropLayer(), backdropIsRefracted: _glass.HasContent && _snap.Material == 3);
         FloatScheduleMaterialApplier.ApplyBorder(_card,

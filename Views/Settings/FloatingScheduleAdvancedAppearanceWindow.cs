@@ -212,6 +212,15 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
                 FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
             });
         }
+        else if (!FloatingScheduleMaterialCompat.SupportsSystemBackdrop)
+        {
+            // Win10 没有系统云母（Issue #14）：明确告知用户看到的是抓屏近似效果，不是原生 Mica。
+            p.Items.Add(new TextBlock
+            {
+                Text = "当前是 Windows 10：原生云母仅 Windows 11 提供，云母/亚克力已切换为抓屏近似效果，不会覆盖桌面壁纸。",
+                FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+            });
+        }
         p.Items.Add(RowToggle("果冻效果（仅液态玻璃）", _s.FloatingScheduleJellyEnabled, v => _s.FloatingScheduleJellyEnabled = v));
         p.Items.Add(RowSlider("圆角程度 (0~10px)", _s.FloatingScheduleCornerRadius, 0, 10, 0.5, v => _s.FloatingScheduleCornerRadius = v, out _));
         p.Items.Add(RowSlider("效果强度 (0~100%)", _s.FloatingScheduleMaterialIntensity * 100, 0, 100, 1, v => _s.FloatingScheduleMaterialIntensity = v / 100.0, out _));
