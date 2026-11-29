@@ -40,6 +40,8 @@ public sealed class FloatScheduleGlassBackdrop
     readonly object _affinityLock = new();
     IntPtr _excludedHwnd;
     uint _originalAffinity;
+    long _blackRecoveryTick;   // 上次因"抓到纯黑"而归还捕获排除的节拍（限频用）
+    int _blackStreak;          // 连续黑帧计数（用于判断捕获排除是否卡死）
 
     // ===== 抓帧 / 折射缓冲 =====
     byte[]? _src;                    // 采样抓帧缓冲（尺寸 = 卡片）
@@ -76,6 +78,23 @@ public sealed class FloatScheduleGlassBackdrop
     public bool NeedsApply { get; private set; }
 
     public void ClearNeedsApply() => NeedsApply = false;
+
+    /// <summary>
+    /// 【UI 线程】作废当前折射内容：HasContent 变 false、未提交的帧一并丢弃。
+    /// 隐藏 / 恢复显示后旧帧的位置与尺寸都可能已经失效（显示出来就是放大 / 错位 / 黑块），
+    /// 宿主应先作废并回退到近似玻璃层，等新的采样帧提交后再重套满血折射。
+    /// </summary>
+    public void InvalidateContent()
+    {
+        _brush = null;
+        _layer = null;
+        // 采样线程可能正持有 _lock 抓帧 → 拿不到就跳过（不清 _dirty 只影响一帧，提交后即被新帧覆盖），绝不阻塞 UI。
+        if (Monitor.TryEnter(_lock))
+        {
+            try { _dirty = false; }
+            finally { Monitor.Exit(_lock); }
+        }
+    }
 
     /// <summary>
     /// 取"卡片背景层"。每次 Apply 都返回**新的** Border（但底层位图/画笔复用），
@@ -137,14 +156,36 @@ public sealed class FloatScheduleGlassBackdrop
         }
     }
 
+    public string? LastRejectReason { get; private set; }
+
     /// <summary>
     /// 【后台线程】用 GDI BitBlt 抓卡片背后的整屏画面 → 折射，结果留在内部缓冲。
     /// 采样期间持续把悬浮窗排除出捕获，停止采样 400ms 后自动恢复。
     /// </summary>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx)
     {
-        if (w < 4 || h < 4) return false;
-        if (!FloatScheduleScreenCapture.TryGetWindowOrigin(hwnd, out int ox, out int oy)) return false;
+        // 【以窗口矩形的真实尺寸为准】缓存尺寸可能滞后于 SizeToContent 的尺寸变化（隐藏期间内容变了）。
+        //   这里绝不"尺寸不一致就拒帧"——那样会形成永久死循环（拒帧 → 不提交 → 采样参数永不更新 →
+        //   永远抓不到帧，表现为恢复显示后玻璃整块丢折射）。宽高不一致最多让位图被轻微拉伸，肉眼不可见。
+        if (!FloatScheduleScreenCapture.TryGetWindowSize(hwnd, out int rectW, out int rectH))
+        {
+            LastRejectReason = "取窗口矩形失败（句柄可能已失效）";
+            return false;
+        }
+        w = rectW; h = rectH;
+        if (w < 4 || h < 4) { LastRejectReason = $"窗口尺寸过小 {w}x{h}"; return false; }
+        if (!FloatScheduleScreenCapture.TryGetWindowOrigin(hwnd, out int ox, out int oy))
+        {
+            LastRejectReason = "取窗口原点失败";
+            return false;
+        }
+        // 抓帧区域必须完整落在虚拟桌面内：隐藏/显示过渡与贴边滑出时窗口在屏幕外，
+        // 越界部分 BitBlt 只会给出纯黑，这种帧没有意义（等窗口回到屏内自然会恢复采样）。
+        if (!FloatScheduleScreenCapture.IsRegionFullyOnScreen(ox, oy, w, h))
+        {
+            LastRejectReason = $"抓帧区域越出屏幕 ({ox},{oy}) {w}x{h}";
+            return false;
+        }
 
         // GDI 抓屏前确保自身已排除出捕获：BitBlt 抓到的就是"自己正下方的合成画面"。
         // 【必须在 _lock 之外】首次设置排除后要等 DWM 合成一帧，持锁会把 UI 线程的 Commit 卡住。
@@ -168,11 +209,30 @@ public sealed class FloatScheduleGlassBackdrop
                 bool capOk;
                 lock (_captureLock)
                     capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!);
-                if (!capOk) return false;
+                if (!capOk) { LastRejectReason = "BitBlt / GetDIBits 抓帧失败"; return false; }
 
-                // 【纯黑防御】自身被排除出捕获时，DWM 有时会把窗口区域返回为纯黑（截图工具重配捕获会话后）。
-                // 纯黑不是桌面内容：丢弃本帧、保留上一帧，绝不把黑块提交上去。
-                if (IsNearlyAllBlack(_src!, w, h)) return false;
+                // 【纯黑防御 + 排除失效自愈】自身被排除出捕获时，DWM 有时会把窗口区域返回为纯黑：
+                //   窗口隐藏-显示后、或截图工具重配捕获会话后，此前设置的捕获亲和性在 DWM 侧会失效/错配，
+                //   于是一路抓到纯黑 → 每帧都被丢弃 → 玻璃整块丢折射且永不恢复。
+                //   这里主动归还一次排除，下一帧的 EnsureCaptureExclusion 会重新设置，绝大多数情况下即可恢复抓帧。
+                if (IsNearlyAllBlack(_src!, w, h))
+                {
+                    LastRejectReason = "抓到纯黑帧（捕获排除可能失效）";
+                    // 连续黑帧达到阈值才归还捕获排除（重新设置排除后的头一两帧本来就可能是黑的，
+                    // 若每帧都归还就会变成"设置了排除→黑→归还→再设置→黑"的死循环）。
+                    if (++_blackStreak >= 8)
+                    {
+                        long nowTick = Environment.TickCount64;
+                        if (nowTick - _blackRecoveryTick > 500)
+                        {
+                            _blackRecoveryTick = nowTick;
+                            _blackStreak = 0;
+                            ReleaseCaptureExclusion();
+                        }
+                    }
+                    return false;
+                }
+                _blackStreak = 0;
 
                 // cf78b44：pad=0、卡片铺满整幅；keepOutsidePixels=true 让圆角外的像素保持抓到的桌面
                 // （圆角裁剪由承载 Border 的 CornerRadius 负责）。

@@ -1001,6 +1001,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             {
                 EnsureWindow();
                 ShowWindow();       // 内部含 ApplyWindowLayer（后置 Topmost/Bottom z-order，必须 Show 后 hwnd 存在才生效）
+                ResumeGlassSamplingAv();
                 RefreshSchedule();  // 填 UI 内容：_containerBorder.Child 赋值；SizeToContent 决定窗口尺寸
                 // 独立进程模式下本次刷新已把模型写入缓存（未连接时由 Init 补发），
                 // 子进程随后连上时无需再全量 RefreshSchedule 一次。
@@ -1635,7 +1636,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (IndependentRequested) return;
         // 云母/亚克力的系统模糊背板不经过应用的圆角 Border：必须让 Avalonia 在创建窗口渲染目标前
         // 知道裁剪半径，否则背板按直角窗口绘制，会在卡片圆角外侧露出一块方形底色。
-        ApplyWin32BackdropCornerRadiusAv(_settings.FloatingScheduleCornerRadius);
+        if (FloatScheduleMaterialApplier.SupportsSystemBackdrop(ResolveMaterialAv()))
+            ApplyWin32BackdropCornerRadiusAv(_settings.FloatingScheduleCornerRadius);
         _windowBackdropCornerRadiusAv = _settings.FloatingScheduleCornerRadius;
         _window = new Window
         {
@@ -1696,6 +1698,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
             ApplyPreventCaptureAv();
 #endif
             ApplyWindowLayer();
+            // 【系统材质背板】DWM / 窗口着色 API 只接受真实 HWND：窗口 Show 出句柄后必须重放一次，
+            //   否则首次创建窗口时（句柄尚未创建）云母/亚克力只能退回 Avalonia 自带透明级别。
+            try { ApplyWindowTransparencyAv(); } catch { }
             // 初次打开时强制应用点击穿透 + 指针淡化（Host 可能在打开前就保存了配置；
             //  非 Windows 平台下 Win 分支不执行，由此方法走 IsHitTestVisible 跨平台兜底）
             ApplyClickThrough();
@@ -1772,6 +1777,19 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
         _window.Content = _containerBorder;
 
+        // 【对齐 ClassIsland】CompositionMaterial.Avalonia 的原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
+        //   该库只会画 FallbackBrush（纯色）。这里收到通知后重渲染一次 → 自动回退到系统原生背板实现。
+        FloatScheduleCompositionMaterialHost.OnUnavailable = () =>
+        {
+            try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
+        };
+        // 11.3 合成材质宿主判定不可用（合成器/反射成员缺失）→ 同样重渲染一次，回退系统原生背板。
+        FloatScheduleWinUi11MaterialHost.OnUnavailable = () =>
+        {
+            try { _logger.LogWarning("悬浮窗材质：Avalonia 11.3 合成材质不可用，已回退系统原生背板。原因：{Reason}", FloatScheduleWinUi11MaterialHost.LastError); } catch { }
+            try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
+        };
+
         // 【随机窗口名】窗口建立时按设置应用标题（RandomTitle 开=随机串，关=默认标题）
         ApplyRandomTitleAv();
     }
@@ -1792,8 +1810,28 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     private void HideWindow()
     {
+        _glassSampleAllowedAv = false;   // 窗口不可见：停止液态玻璃采样（恢复显示并稳定后再放行）
         try { _window?.Hide(); } catch { }
         StopRenderKeepAliveAv();   // 窗口隐藏：无需再保温（重新显示时由 ShowWindow 重新挂上）
+    }
+
+    /// <summary>放行液态玻璃背景采样，并在窗口已可见时立刻补采一帧
+    /// （隐藏 / 隐藏·显示过渡动画结束后调用；过渡期间窗口在屏幕外，抓到的帧不可用）。</summary>
+    private void ResumeGlassSamplingAv()
+    {
+        _glassSampleAllowedAv = true;
+        if (ResolveMaterialAv() != 3 || _window?.IsVisible != true) return;
+        // 【作废旧帧】隐藏期间卡片尺寸/位置可能都变过，恢复显示前那一帧折射内容不再可信
+        //   （典型表现：内容放大、错位、带黑块）。先作废并立刻换回近似玻璃层，
+        //   等第一帧新采样提交后由"内容有/无翻转"机制自动重套成满血液态玻璃。
+        _glassAv.InvalidateContent();
+        _glassContentPublishedAv = false;
+        if (_lastModelAv != null) PublishModelAv(_lastModelAv);
+        // 【立刻重置捕获排除】窗口隐藏-显示后，DWM 侧此前设置的捕获亲和性会失效——抓到的整块纯黑，
+        //   要等"连续黑帧"兜底逻辑兜回来才会恢复（表现为恢复显示后要等一会儿折射才回来）。
+        //   这里先主动归还，下一帧抓帧会重新设置亲和性，恢复显示后第一帧就能抓到干净画面。
+        _glassAv.ReleaseCaptureExclusion();
+        _ = RefreshGlassBackdropAvAsync();
     }
 
     /// <summary>显式 / 事件驱动的层级应用（不受置底竞争防护约束，必须落实）。</summary>
@@ -2499,6 +2537,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     {
                         EnsureWindow();
                         ShowWindow();
+                        ResumeGlassSamplingAv();
                         RefreshSchedule();
                         ApplyWindowLayer();
                         // 【修复：重启后窗口不显示（独立进程模式）】立刻下发一次可见性：
@@ -2769,6 +2808,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
             // 释放窗口引用：EnsureWindow 守卫保证独立模式期间不再重建；回退时再重建
             _window = null;
+            // 11.3 合成材质视觉跟随窗口生命周期：窗口销毁时一并卸载（否则会残留到窗口句柄失效后的合成器）
+            try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
             _fpsTickSubAv?.Dispose();
         _fpsTickSubAv = null;
         _currentFpsTextAv = null;
@@ -2806,6 +2847,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
             EnsureWindow();
             ShowWindow();
+            ResumeGlassSamplingAv();
             RefreshSchedule();
             ApplyWindowLayer();
             ApplyClickThrough();
@@ -3000,7 +3042,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
         ex |= WS_EX_TOOLWINDOW;
 
         bool through = _settings.FloatingScheduleClickThrough;
-        bool wantLayered = !_settings.FloatingSchedulePreventCapture || through;
+        // 系统材质背板（Win11 DWM 云母 / 桌面亚克力）不会被绘制在 WS_EX_LAYERED 窗口上：
+        //   使用原生背板且未开点击穿透时移除分层位；穿透开启时 LAYERED 是硬性前提（见方法头注释），保留。
+        bool nativeBackdrop = FloatScheduleMaterialApplier.SupportsSystemBackdrop(ResolveMaterialAv())
+            && FloatScheduleNativeBackdrop.SupportsThisSystem
+            && !FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(ResolveMaterialAv());
+        bool wantLayered = through || (!_settings.FloatingSchedulePreventCapture && !nativeBackdrop);
         if (wantLayered) ex |= WS_EX_LAYERED_AV;
         else ex &= ~WS_EX_LAYERED_AV;
 
@@ -4031,6 +4078,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (_window == null || !_settings.EnableFloatingSchedule) return;
         if (_dragActiveAv || _edgeAnimatingAv) return;      // 拖动/贴边滑移中不打断
         bool wantHide = EvaluateShouldHideAv();
+        // 【自愈】窗口已可见且不在过渡中，却仍关着液态玻璃采样闸门（异常路径漏了开闸）→ 重新放行，
+        //   否则背景会永久冻结在恢复显示那一刻的画面上。
+        if (!wantHide && !_hideAnimActiveAv && _window.IsVisible && !_glassSampleAllowedAv) ResumeGlassSamplingAv();
         if (_hideAnimActiveAv)
         {
             // 过渡动画进行中：目标翻转时从"当前进度"重新补间（隐式动画语义）——
@@ -4053,7 +4103,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         else
         {
             // 【入场】先恢复到用户位置并以"完全移出 + 透明"状态显示，再滑入 + 淡入
-            if (!StartHideShowAv(false)) ShowWindow();
+            if (!StartHideShowAv(false))
+            {
+                ShowWindow();
+                ResumeGlassSamplingAv();   // 无过渡动画：直接放行采样
+            }
             RefreshSchedule();
         }
     }
@@ -4124,6 +4178,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (_window == null || _containerBorder == null) return false;
         try
         {
+            // 【液态玻璃采样闸门】过渡期间窗口会滑到屏幕顶端之外，抓到的帧越界部分为纯黑（且过不了全黑判定），
+            //   提交上去就是"规则隐藏再恢复后采样异常"。这里先关闸，恢复显示滑入完成后再放行（见 FinishHideShowAv）。
+            _glassSampleAllowedAv = false;
             if (!_hideAnimActiveAv)
             {
                 // 新的一次过渡：先确定基准位置（用户放置位）与"完全滑出屏幕顶端"的位移量
@@ -4255,6 +4312,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             _hiddenByAnimAv = false;
             RestoreInteractionAv();   // 动画结束：按点击穿透设置恢复交互
+            ResumeGlassSamplingAv();  // 已滑回用户放置位：放行采样并立刻补采一帧
         }
         _hideAnimActiveAv = false;
     }
@@ -4289,6 +4347,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try { if (_containerBorder != null) _containerBorder.Opacity = 1; } catch { }
         _hideAnimActiveAv = false;
         RestoreInteractionAv();
+        if (animating) ResumeGlassSamplingAv();   // 过渡被打断回到完全可见：重新放行液态玻璃采样
     }
 
     private void StopHideShowTimerAv()
@@ -5279,7 +5338,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 model.CardBackgroundArgb,
                 _settings.FloatingScheduleCustomBackgroundPath,
                 root,
-                osBackdrop: matAv == 1 || matAv == 2,   // 云母走窗口级系统背板；亚克力走系统亚克力；液态玻璃走自绘"折射"管线（刻意不启用系统模糊）
+                // 云母/亚克力都走系统合成背板；无云母的系统（Win10）上云母复用系统亚克力（见 FloatScheduleMaterialApplier）
+                osBackdrop: FloatScheduleMaterialApplier.SupportsSystemBackdrop(matAv),
                 // 内容内边距内移（材质层需铺满整卡，避免非半透明材质出现空心边框）
                 contentPadding: new Thickness(_settings.FloatingScheduleMarginLeft, _settings.FloatingScheduleMarginTop, _settings.FloatingScheduleMarginRight, _settings.FloatingScheduleMarginBottom),
                 backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3);
@@ -5404,8 +5464,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   等于每 tick 推倒重建整棵可视树，正是"整表看起来只有 2fps"的根因。
     readonly FloatScheduleGlassBackdrop _glassAv = new();
     int _glassWorkerBusyAv;
+    long _glassWorkerStartTickAv;       // 当前抓帧工作的起始节拍（看门狗用）
     int _glassCacheRetryPendingAv;      // 采样参数缓存为空时，避免重复向 UI 线程讨要
     bool _glassContentPublishedAv;      // 上次发布模型时是否已有折射内容（翻转时需重建材质）
+    // 【采样闸门】窗口隐藏 / 隐藏·显示过渡动画期间一律不采样、不提交。
+    //   过渡动画会把窗口整体滑到屏幕顶端之外，此时抓到的帧越界部分为纯黑（且过不了全黑判定），
+    //   提交上去就是用户报的"规则隐藏再恢复后采样异常"。恢复显示并在最终位置稳定后才重新放行。
+    volatile bool _glassSampleAllowedAv = true;
     FloatScheduleHighResTicker? _glassTickerAv;
     FloatScheduleRenderModel? _lastModelAv;
 
@@ -5573,6 +5638,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         if (_window == null || _containerBorder == null) return Task.CompletedTask;
         if (ResolveMaterialAv() != 3 || !_window.IsVisible) return Task.CompletedTask;
+        if (!_glassSampleAllowedAv) return Task.CompletedTask;   // 隐藏 / 过渡动画中：不采样
         IntPtr hwnd;
         try { hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero; } catch { return Task.CompletedTask; }
         if (hwnd == IntPtr.Zero) return Task.CompletedTask;
@@ -5604,7 +5670,17 @@ public class FloatingScheduleService : IHostedService, IDisposable
     /// </summary>
     void SampleGlassBackdropAv()
     {
-        if (Interlocked.Exchange(ref _glassWorkerBusyAv, 1) == 1) return;   // 上一帧还没算完，跳过本拍
+        if (!_glassSampleAllowedAv) return;                                  // 隐藏 / 过渡动画中：不采样
+        if (Interlocked.Exchange(ref _glassWorkerBusyAv, 1) == 1)
+        {
+            // 【看门狗】BitBlt / SetWindowDisplayAffinity 在窗口隐藏-显示、远程会话重配捕获时可能长时间不返回，
+            //   busy 一旦卡在 1，节拍器还会继续喊拍但每拍都被跳过 → 背景永久冻结在旧画面上（错位 / 黑块且不恢复）。
+            //   超过 3 秒仍未完成即强制复位，让后续节拍继续采样。
+            if (Environment.TickCount64 - Interlocked.Read(ref _glassWorkerStartTickAv) < 3000) return;
+            Interlocked.Exchange(ref _glassWorkerBusyAv, 0);
+            _logger.LogDebug("液态玻璃采样工作线程超过 3s 未返回，已强制复位采样状态");
+        }
+        Interlocked.Exchange(ref _glassWorkerStartTickAv, Environment.TickCount64);
         // 【派发到线程池，不占节拍器线程】BitBlt / DwmFlush 偶发会卡几百毫秒，
         // 若在节拍器线程里同步做，节拍会被单个卡帧吃掉（表现为"偶尔出现约 1s 的位置延迟"）。
         ThreadPool.UnsafeQueueUserWorkItem(_ =>
@@ -5617,6 +5693,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     void SampleGlassBackdropCoreAv()
     {
+        if (!_glassSampleAllowedAv) return;   // 派发到线程池期间刚好进入了隐藏 / 过渡动画：直接放弃本帧
         IntPtr hwnd = _glassHwndAv;
         int w = _glassPxWAv, h = _glassPxHAv;
         if (hwnd == IntPtr.Zero || w < 4 || h < 4)
@@ -5634,8 +5711,40 @@ public class FloatingScheduleService : IHostedService, IDisposable
             return;
         }
         _glassAv.PreventCapture = _glassPreventCaptureAv;
-        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv)) return;
+        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv))
+        {
+            // 【必须自愈】抓帧会被拒（采样尺寸与窗口矩形不一致 / 抓帧区域越界 / 黑帧）——
+            //   旧实现只在 Commit 里才发现"缓存尺寸 ≠ 实际尺寸"并顺手刷新参数；现在抓帧阶段就拒帧，
+            //   若这里不回头重新同步参数，缓存尺寸一旦与窗口实际尺寸不符就会**永久**抓不到帧：
+            //   表现为隐藏恢复后背景冻结在旧画面上（内容对不上、被拉伸、带黑块），且再也不会自行恢复。
+            RequestGlassParamResyncAv();
+            return;
+        }
         Dispatcher.UIThread.Post(CommitGlassBackdropAv, DispatcherPriority.Render);
+    }
+
+    long _glassParamResyncTickAv;   // 上次因抓帧被拒而回头同步采样参数的节拍（限频，避免与节拍器互相空转）
+    long _glassRejectLogTickAv;     // 上次记录"持续抓帧失败"诊断日志的节拍
+
+    /// <summary>【任意线程】请 UI 线程重新读一次采样参数（句柄 / 尺寸 / DPI / 圆角）并立刻补采一帧。</summary>
+    void RequestGlassParamResyncAv()
+    {
+        long now = Environment.TickCount64;
+        long last = Interlocked.Read(ref _glassParamResyncTickAv);
+        if (now - last < 300) return;   // 限频：持续拒帧时最多 300ms 一次
+        Interlocked.Exchange(ref _glassParamResyncTickAv, now);
+        // 抓帧持续失败时留下原因，便于排查"恢复显示后丢折射"这类只在特定时序出现的问题。
+        if (now - Interlocked.Read(ref _glassRejectLogTickAv) > 10000)
+        {
+            Interlocked.Exchange(ref _glassRejectLogTickAv, now);
+            _logger.LogInformation("液态玻璃背景采样连续失败，原因：{Reason}", _glassAv.LastRejectReason ?? "未知");
+        }
+        if (Interlocked.Exchange(ref _glassCacheRetryPendingAv, 1) != 0) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            Interlocked.Exchange(ref _glassCacheRetryPendingAv, 0);
+            _ = RefreshGlassBackdropAvAsync();
+        });
     }
 
     /// <summary>【UI 线程】只做换图：原位更新位图并就地换背景，绝不 PublishModelAv（那会重建整棵可视树）。</summary>
@@ -5643,6 +5752,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         try
         {
+            // 【采样闸门】隐藏 / 过渡动画期间抓到的帧一律作废：窗口正在屏幕外滑行，抓到的画面与最终位置无关。
+            //   保留上一帧（位置正确）的折射内容，等恢复显示稳定后重新采样覆盖。
+            if (!_glassSampleAllowedAv) return;
             // 【尺寸校验】位图是按采样时的物理尺寸生成的，承载 Border 又是 Stretch.Fill：
             // 若卡片当前尺寸与之不一致（初始化布局未完成、拖动中尺寸变化），背景就会被硬拉伸 ——
             // 典型表现就是"首次拖动出现极大的纵向拉伸"。不一致就丢弃本帧并刷新采样参数。
@@ -5680,10 +5792,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// 高级外观：按当前材质联动窗口透明级别。
-    /// 云母(1) 走窗口级系统云母背板（WindowTransparencyLevel.Mica；Win11 有，Win10 回退 AcrylicBlur 亚克力模糊）；
-    /// 亚克力(2) 走系统合成材质（ExperimentalAcrylicBorder），需要 TransparencyLevelHint 含 AcrylicBlur/Blur
-    ///   才能让系统采样到桌面背景做模糊；
+    /// 高级外观：按当前材质联动窗口透明级别 + 应用材质背板。
+    /// 云母(1) / 亚克力(2) 按三级优先级：
+    ///   ① 【对齐 ClassIsland】CompositionMaterial.Avalonia（宿主主界面同一套材质，Win11 自行打开
+    ///      DWMWA_USE_HOSTBACKDROPBRUSH 并注入合成笔刷，着色/噪声在 Avalonia 层）——窗口保持纯 Transparent；
+    ///   ② 系统原生背板（<see cref="FloatScheduleNativeBackdrop"/>）：Win11 DWM 系统背板 / Win10 窗口级亚克力；
+    ///   ③ Avalonia 自带透明级别（仅系统 API 完全不可用时兜底）。
     /// 液态玻璃(3) 刻意保持纯 Transparent —— Apple 取向是"透镜折射而非模糊"，背景保持清晰；
     /// 其余材质同样纯 Transparent（保证卡片圆角外真透明、无系统模糊）。
     /// </summary>
@@ -5692,32 +5806,77 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try
         {
             if (_window == null) return;
-            // 云母背板的亮/暗变体（MicaLight/MicaDark）跟随窗口主题，先对齐主题再设透明级别：
-            // 否则强制深色/浅色的悬浮窗会套上错误变体的云母，表现为整块发灰的浅色板（深色卡片尤为明显）。
-            var theme = ResolveFloatingDarkThemeAv() ? ThemeVariant.Dark : ThemeVariant.Light;
+            // 云母/亚克力的深浅变体跟随窗口有效主题：先对齐主题再设材质，
+            // 否则强制深色/浅色的悬浮窗会套上错误变体的背板，表现为整块发灰（深色卡片尤为明显）。
+            bool dark = ResolveFloatingDarkThemeAv();
+            var theme = dark ? ThemeVariant.Dark : ThemeVariant.Light;
             if (_window.RequestedThemeVariant != theme) _window.RequestedThemeVariant = theme;
             int m = ResolveMaterialAv();
+            // 系统材质背板（云母 / 亚克力）：云母在无云母的系统上由 ResolveOsMaterial 降级为亚克力。
+            bool sysBackdrop = FloatScheduleMaterialApplier.SupportsSystemBackdrop(m);
             // 合成背板几何使用物理像素：按窗口缩放把 DIP 圆角换算后写入（须早于首帧渲染读取）。
-            if (m == 1 || m == 2)
+            if (sysBackdrop)
                 ApplyWin32BackdropCornerRadiusAv(
                     Math.Clamp(_settings.FloatingScheduleCornerRadius, 0, 10) * Math.Max(0.1, _window.RenderScaling));
             // 圆角设置变了但窗口是旧半径创建的（例如先在半透明下调圆角、再切到云母/亚克力）→ 需要重建窗口，
             // 让合成背板按新半径重新裁剪；否则切换材质时仍会露出方形底色。
-            if ((m == 1 || m == 2) && _windowBackdropCornerRadiusAv >= 0 &&
+            if (sysBackdrop && _windowBackdropCornerRadiusAv >= 0 &&
                 Math.Abs(_windowBackdropCornerRadiusAv - Math.Clamp(_settings.FloatingScheduleCornerRadius, 0, 10)) > 0.01)
                 ScheduleBackdropCornerRebuildAv();
-            int mode = (m == 1 || m == 2) ? m : 0;   // 1=云母(Mica) 2=亚克力(AcrylicBlur) 0=纯透明
+            // 1=云母 2=亚克力 0=纯透明；Win10 无云母 → 云母解析为 2（系统亚克力）
+            int mode = FloatScheduleMaterialApplier.ResolveOsMaterial(m);
+            // 扩展样式随材质联动：DWM 系统背板要求移除 WS_EX_LAYERED（分层窗口不绘制系统背板）。
+            ApplyExStylesAv();
+            var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
+            //   该库在 Win11 自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入 Windows.UI.Composition 合成笔刷，
+            //   因此这里不能再叠 DWM 系统背板 / 窗口级亚克力（会变成两层模糊发灰），窗口保持纯 Transparent。
+            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode))
+            {
+                FloatScheduleNativeBackdrop.Apply(hwnd, 0, dark, 0, 0, 0);   // 清掉上一次可能残留的系统背板
+                if (_lastTransparencyModeAv == 0) return;
+                _lastTransparencyModeAv = 0;
+                _window.TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
+                return;
+            }
+            // 【原生系统材质背板】必须拿到真实 HWND（窗口 Show 之后才有效）。
+            int native = FloatScheduleNativeBackdrop.Apply(
+                hwnd, mode, dark, ResolveMaterialTintArgbAv(),
+                _settings.FloatingScheduleMaterialIntensity,
+                Math.Clamp(_settings.FloatingScheduleCornerRadius, 0, 10));
+            if (native != 0 || (sysBackdrop && hwnd == IntPtr.Zero && FloatScheduleNativeBackdrop.SupportsThisSystem))
+            {
+                // 原生背板接管材质（或窗口句柄尚未创建、稍后由 Opened 重放）→ 窗口保持纯透明，
+                // 禁止 Avalonia 再画自己的模糊/云母层（两层叠加必然发灰）。
+                if (_lastTransparencyModeAv == 0) return;   // 透明级别未变则跳过（该属性会触发平台调用）
+                _lastTransparencyModeAv = 0;
+                _window.TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
+                return;
+            }
             if (mode == _lastTransparencyModeAv) return;   // 透明级别未变则跳过（该属性会触发平台调用）
             _lastTransparencyModeAv = mode;
             _window.TransparencyLevelHint = mode switch
             {
-                // 云母：优先系统云母背板；Win11 以下无云母 → 回退亚克力模糊保底观感
+                // 云母：Avalonia 合成背板（兜底路径，仅系统背板 API 不可用时）
                 1 => new[] { WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
                 2 => new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
                 _ => new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None },
             };
         }
         catch (Exception ex) { _logger.LogDebug(ex, "ApplyWindowTransparencyAv 异常（忽略）"); }
+    }
+
+    /// <summary>材质 tint 基色（0xAARRGGBB）= 主题卡片色 × 用户不透明度（系统材质着色 / 独立进程快照共用）。</summary>
+    private uint ResolveMaterialTintArgbAv()
+    {
+        uint tintArgb = 0xCC2D2D30;
+        if (ThemeHelper.GetCardBackgroundBrush() is SolidColorBrush scbTint)
+        {
+            var tc = scbTint.Color;
+            byte ta = (byte)Math.Round(Math.Clamp(_settings.FloatingScheduleOpacity, 0.0, 1.0) * 255);
+            tintArgb = ((uint)ta << 24) | ((uint)tc.R << 16) | ((uint)tc.G << 8) | tc.B;
+        }
+        return tintArgb;
     }
 
     /// <summary>进程内 FPS 角标：每 500ms 由渲染 tick 计数换算帧率，写入"渲染/无等待"双值。</summary>
@@ -5758,13 +5917,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private FloatScheduleWindowSettings BuildWindowSettingsSnapshotAv()
     {
         // 材质 tint 基色 = 主题卡片色 × 用户不透明度 Alpha（与进程内卡片背景同源，供子进程材质层）
-        uint tintArgb = 0xCC2D2D30;
-        if (ThemeHelper.GetCardBackgroundBrush() is SolidColorBrush scbTint)
-        {
-            var tc = scbTint.Color;
-            byte ta = (byte)Math.Round(Math.Clamp(_settings.FloatingScheduleOpacity, 0.0, 1.0) * 255);
-            tintArgb = ((uint)ta << 24) | ((uint)tc.R << 16) | ((uint)tc.G << 8) | tc.B;
-        }
+        uint tintArgb = ResolveMaterialTintArgbAv();
         // 边框与材质互斥：液态玻璃(3)/古卷(4) 下强制不显示边框
         var mat = ResolveMaterialAv();
         bool borderOn = _settings.FloatingScheduleBorderEnabled && mat != 3 && mat != 4;
@@ -5868,7 +6021,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             {
                 if (!_settings.EnableFloatingSchedule) return;
                 int m = ResolveMaterialAv();
-                if (m != 1 && m != 2) return;   // 只有云母/亚克力使用系统模糊背板
+                if (!FloatScheduleMaterialApplier.SupportsSystemBackdrop(m)) return;   // 只有云母/亚克力使用系统合成背板
                 // 独立进程由子进程自检半径并主动以 ExitCodeSelfUpdate 退出，宿主统一用新半径重启；
                 // 这里只处理进程内窗口（重建窗口才能让合成背板按新半径重新裁剪）。
                 if (IndependentRequested) return;

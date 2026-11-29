@@ -47,7 +47,12 @@ internal sealed class FloatScheduleHighResTicker : IDisposable
             {
                 try { _onTick(); } catch { }
 
-                double hz = Math.Clamp(_rateHz(), 1, 240);
+                // 采样率读取同样要兜住：此前它写在 try 之外，宿主设置对象一旦在某一拍拿不到
+                // （反序列化/重载的瞬间）就会抛异常跑出 while，**整个节拍线程永久退出**——
+                // 表现为液态玻璃背景彻底不再刷新（看起来像"背景冻结 / 采样异常"）。
+                double hz;
+                try { hz = Math.Clamp(_rateHz(), 1, 240); }
+                catch { hz = 30; }
                 double intervalMs = 1000.0 / hz;
                 nextMs += intervalMs;
                 double nowMs = ElapsedMs(start);

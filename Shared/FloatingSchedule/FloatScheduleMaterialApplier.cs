@@ -5,8 +5,10 @@
 //
 // 【三条独立管线】依据微软 / 苹果一手规格，把云母、亚克力、液态玻璃拆成三条独立管线，
 // 不再是"同一图层栈只换强度系数"（那样必然表现为"同效果的不同强度"）：
-//   1 云母    ：窗口级系统云母背板（Win11 DWM/云母：以桌面壁纸为底、近不透明）+ 卡片着色膜，对齐 ClassIsland 画刷类型"云母"
-//   2 亚克力  ：Win11 官方五层配方 背景→模糊→亮度/对比层→tint 覆盖→噪点(~2%) + 1px 柔和内描边（背景模糊但可辨）
+//   1 云母    ：优先复用 ClassIsland 宿主同款 CompositionMaterial.Avalonia（MicaMaterial）；
+//               库不可用时退回系统原生背板（Win11 DWM Mica；Win10 无云母 → 双层原生亚克力）
+//   2 亚克力  ：优先 CompositionMaterial.Avalonia（AcrylicMaterial，Win11 host backdrop 笔刷 + 着色/噪声层）；
+//               库不可用时退回系统原生背板（Win11 DWM Desktop Acrylic / Win10 窗口级亚克力），卡片零自绘层
 //   3 液态玻璃：Apple 取向"透镜折射而非模糊"——背景保持清晰 + 极低 tint + 强 1px 镜面 rim
 //               + 顶部镜面高光带 + 边缘透镜内发光 + 暖冷错位色散（真实窗口刻意不做系统模糊）
 using System;
@@ -27,6 +29,21 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 /// </summary>
 public static class FloatScheduleMaterialApplier
 {
+    /// <summary>系统是否提供云母背板（仅 Windows 11 build ≥ 22000；Win10 无云母）。</summary>
+    public static bool MicaSupported { get; } =
+        OperatingSystem.IsWindows() && Environment.OSVersion.Version.Build >= 22000;
+
+    /// <summary>
+    /// 材质在"系统侧"的实际实现：云母在无云母的系统（Win10）上回退为亚克力（2）。
+    /// 实际绘制由 <see cref="FloatScheduleNativeBackdrop"/> 直接调用系统 API 完成
+    /// （Win11：DWM 系统背板；Win10：窗口级亚克力 + 卡片级系统亚克力），不使用自绘背景。
+    /// </summary>
+    public static int ResolveOsMaterial(int material) =>
+        material == 1 && !MicaSupported ? 2 : material;
+
+    /// <summary>该材质是否需要系统合成背板（云母 / 亚克力；云母在 Win10 由亚克力回退承接）。</summary>
+    public static bool SupportsSystemBackdrop(int material) => material == 1 || material == 2;
+
     /// <summary>
     /// 背景透卡模糊半径（px）——各材质的核心物理差异之一，供编辑器预览按其模糊自绘背景：
     /// 云母中轻（壁纸轻模糊，取向为"壁纸着色"而非"透视模糊"）、亚克力中等（背景可辨）、液态玻璃≈0（保持清晰，Apple 取向为折射而非模糊）。
@@ -45,9 +62,11 @@ public static class FloatScheduleMaterialApplier
 
     /// <summary>
     /// 把材质应用到卡片 Border（就地修改 Background/Child）。
-    /// osBackdrop=true 表示当前宿主是"透明窗口 + 可拿到 OS 合成背景"（真实悬浮窗进程内/子进程），
-    ///   云母 走窗口级系统云母背板（窗口 TransparencyLevelHint=Mica 提供，卡片不再叠着色膜，与宿主 Mica 对齐）；
-    ///   亚克力 走系统合成材质（ExperimentalAcrylicBorder，真实桌面背景模糊）；
+    /// osBackdrop=true 表示当前宿主是"透明窗口 + 可拿到系统材质背板"（真实悬浮窗进程内/子进程），
+    ///   云母 走窗口级系统云母背板（Win11 DWM Mica），卡片零自绘层；
+    ///   Win10 无云母 → 双重亚克力（窗口级系统亚克力 + 卡片级系统亚克力，不新增自定义层）；
+    ///   亚克力 走系统桌面亚克力（Win11 DWM Desktop Acrylic / Win10 窗口级亚克力），卡片零自绘层；
+    ///   系统背板的实际调用见 <see cref="FloatScheduleNativeBackdrop"/>。
     /// osBackdrop=false 表示不透明宿主（编辑器预览）——系统材质采不到背后画面，改走自绘玻璃图层。
     /// 液态玻璃无论何种宿主都走自绘"折射"管线（真实窗口刻意不启用系统模糊，Apple 取向）。
     /// backdropLayer 为调用方（编辑器）提供的"背景透卡"控件（承载被模糊的示例背景），仅 osBackdrop=false 时使用。
@@ -60,24 +79,33 @@ public static class FloatScheduleMaterialApplier
         // 材质层必须铺满整卡（含原 Padding 区域），否则 card.Background=null 时会出现「1px 描边 + 透明空隙 + 内容」的空心框。
         // 做法：card.Padding 归零；内容内边距改由内层容器承载。
         card.Padding = new Thickness(0);
+        // 非云母/亚克力（或非真实窗口）时卸载 11.3 合成材质视觉，避免材质残留在窗口里。
+        if (osBackdrop && material != 1 && material != 2)
+            FloatScheduleWinUi11MaterialHost.Detach();
         Control inner = content;
         if (contentPadding.Left > 0 || contentPadding.Top > 0 || contentPadding.Right > 0 || contentPadding.Bottom > 0)
             inner = new Border { Padding = contentPadding, Child = content };
 
         switch (material)
         {
-            case 1: // 云母（窗口级系统云母背板 + 卡片着色膜）
+            case 1: // 云母（Avalonia 11.3 走合成材质宿主；12.x 复用 CI 的 CompositionMaterial；都不可用走系统原生背板）
                 // 用全透明画刷而不是 null：null 的 Border 不参与命中测试，空白区域会直接把指针漏给窗口，
                 // 导致「按在没有文字的地方拖不动」以及悬停进出失效；透明画刷不影响材质透出。
                 card.Background = Brushes.Transparent;
-                card.Child = osBackdrop
-                    ? BuildOsMica(inner, cr)
-                    : BuildMica(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 1, intensity));
+                card.Child = !osBackdrop
+                    ? BuildMica(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 1, intensity))
+                    : BuildWinUi11Material(card, inner, 1, tint, intensity, cr)
+                      ?? BuildCompositionMaterial(inner, cr, 1, tint, intensity)
+                      ?? (MicaSupported
+                          ? BuildOsNativeBackdrop(inner)                          // Win11：DWM 云母，卡片零自绘层
+                          : BuildOsDoubleAcrylic(inner, cr, tint, intensity));    // Win10：双层原生亚克力
                 break;
-            case 2: // 亚克力（Win11 五层配方）
+            case 2: // 亚克力（Avalonia 11.3 合成材质宿主 → CI 的库 → 系统原生材质）
                 card.Background = Brushes.Transparent;
                 card.Child = osBackdrop
-                    ? BuildOsAcrylic(inner, cr, tint, intensity)
+                    ? BuildWinUi11Material(card, inner, 2, tint, intensity, cr)
+                      ?? BuildCompositionMaterial(inner, cr, 2, tint, intensity)
+                      ?? BuildOsNativeBackdrop(inner)   // Win11 DWM 桌面亚克力 / Win10 窗口级亚克力
                     : BuildAcrylic(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 2, intensity));
                 break;
             case 3: // 液态玻璃（Apple 折射取向，始终自绘）
@@ -109,52 +137,92 @@ public static class FloatScheduleMaterialApplier
         return backdrop;
     }
 
-    // ===== 真实悬浮窗：系统合成材质路径（透明窗口 + OS 桌面背景模糊）=====
-    // ExperimentalAcrylicBorder 由 Avalonia 提交给系统合成器，对窗口背后（桌面）做实时模糊；
-    // 需要窗口 TransparencyLevelHint 含 AcrylicBlur/Blur（由窗口侧按材质联动，见 FloatingScheduleService / 子进程）。
-    // 注意：OS 侧模糊半径不可调（只有 AcrylicBlur/Blur 两档），因此亚克力的观感靠
-    //   tint 不透明度 + 亮度层 + 颗粒来体现（可辨识背景 + ~2% 噪点）。
-    // 云母（Material=1）不走 ExperimentalAcrylicBorder：其背板由窗口 TransparencyLevelHint=Mica 提供
-    //   （见 FloatingScheduleService / 子进程的窗口透明级别联动）；卡片不再叠着色膜，直接透出系统云母。
-    private static Control BuildOsAcrylic(Control content, CornerRadius cr, Color tint, double intensity)
+    // ===== 真实悬浮窗：系统合成材质路径（透明窗口 + 系统材质背板）=====
+    // 材质本身完全由系统合成器绘制（Win11：DWM 系统背板；Win10：窗口级亚克力，见 FloatScheduleNativeBackdrop），
+    // 因此卡片侧**不叠加任何自绘层**：不着色膜、不亮度膜、不噪点、不加描边。
+    // 注意：卡片仍保留 Transparent 背景（命中测试需要），内容直接铺在上面。
+    private static Control BuildOsNativeBackdrop(Control content) => content;
+
+    // Win10 无云母 → "双重亚克力"：窗口级系统亚克力（AccentPolicy，见 FloatScheduleNativeBackdrop）
+    //   + 卡片级系统亚克力（Avalonia 原生 ExperimentalAcrylicBorder）叠加出更接近云母的不透明度。
+    //   仅这两层原生亚克力，不额外添加高光 / 噪点 / 描边等自定义层。
+    private static Control BuildOsDoubleAcrylic(Control content, CornerRadius cr, Color tint, double intensity)
     {
         double it = Math.Clamp(intensity, 0, 1);
         var mat = new ExperimentalAcrylicMaterial
         {
             TintColor = tint,
-            TintOpacity = 0.24 + 0.16 * it,      // Win11 亚克力 tint 覆盖（着色透明，保留"模糊但可辨"）
-            MaterialOpacity = 0.38 + 0.20 * it,
+            TintOpacity = 0.26 + 0.26 * it,
+            MaterialOpacity = 0.42 + 0.24 * it,
         };
-        var acrylic = new ExperimentalAcrylicBorder { CornerRadius = cr, Material = mat };
-        // Win11 官方五层：系统模糊之上补 亮度层（白膜，近似 exclusion 混合的提亮；α≈10/255 对齐 Qt AcrylicEffect 的
-        // luminosityColor rgba(255,255,255,10)）+ 噪声层（官方约 2%，用 128px 非周期纹理而非周期点阵）+ 柔和 1px 内描边
         var grid = new Grid();
-        grid.Children.Add(acrylic);
-        grid.Children.Add(new Border { CornerRadius = cr, IsHitTestVisible = false, Background = Solid(0x0A, 0xFF, 0xFF, 0xFF) });
-        grid.Children.Add(new Border { CornerRadius = cr, IsHitTestVisible = false, Background = BuildNoiseBrush() });
+        grid.Children.Add(new ExperimentalAcrylicBorder { CornerRadius = cr, Material = mat });
+        grid.Children.Add(content);
+        return grid;
+    }
+
+    // Avalonia 11.3：把云母 / 亚克力画进窗口的 WinUI 合成视觉树（与 CI 同思路，见 FloatScheduleWinUi11MaterialHost）。
+    // 原生层只负责"系统 backdrop 模糊背板"，着色层（TintColor × TintOpacity）与 CI 一样由 Avalonia 画在卡片里。
+    // 拿不到窗口 / 合成器时返回 null，由调用方回退下一级。
+    static Control? BuildWinUi11Material(Border card, Control content, int material, Color tint, double intensity, CornerRadius cr)
+    {
+        if (!FloatScheduleWinUi11MaterialHost.CanUse(material)) return null;
+        var top = TopLevel.GetTopLevel(card);
+        if (top == null) return null;   // 窗口尚未就绪：本次先回退（不标记不可用，下一次渲染再试）
+        // 首帧之前 WinUiCompositedWindow 还没创建：同样只回退、稍后重试，避免误判为"不可用"。
+        if (!FloatScheduleWinUi11MaterialHost.IsWindowReady(top)) return null;
+        double it = Math.Clamp(intensity, 0, 1);
+        if (!FloatScheduleWinUi11MaterialHost.TryAttach(top, card, material, cr.TopLeft, tint, it))
+        {
+            FloatScheduleWinUi11MaterialHost.MarkUnavailable();
+            return null;
+        }
+        // 着色层按 CI 语义由 Avalonia 画在原生模糊背板之上（TintColor × TintOpacity）。
+        // Win10 的云母是"双重亚克力"（窗口级亚克力 + 卡片级亚克力），着色更要接近云母的不透明度。
+        double tintOpacity = material == 1
+            ? (FloatScheduleNativeBackdrop.DwmBackdropSupported ? 0.24 + 0.28 * it : 0.34 + 0.30 * it)
+            : 0.26 + 0.22 * it;
+        var grid = new Grid();
         grid.Children.Add(new Border
         {
-            CornerRadius = cr, IsHitTestVisible = false,
-            BorderBrush = Solid(0x33, 0xFF, 0xFF, 0xFF), BorderThickness = new Thickness(1),
+            CornerRadius = cr,
+            IsHitTestVisible = false,
+            Background = new SolidColorBrush(Color.FromArgb(
+                (byte)Math.Round(Math.Clamp(tintOpacity, 0, 1) * 255), tint.R, tint.G, tint.B)),
         });
         grid.Children.Add(content);
         return grid;
     }
 
-    // 云母（Mica）：直接使用窗口级系统云母背板，与 ClassIsland 设置页 MyWindow 的用法保持一致
-    //   （宿主只设 TransparencyLevelHint=Mica + Background=Transparent，不再额外叠着色膜）。
-    //   此前额外叠的 ~47.5% 卡片色膜会把系统云母的壁纸色洗成中性灰，导致与宿主 Mica 观感不一致。
-    private static Control BuildOsMica(Control content, CornerRadius cr)
+    // 复用 ClassIsland 的材质实现（CompositionMaterial.Avalonia）：库不可用 / 创建失败返回 null，
+    // 由调用方回退到系统原生材质（Win11 DWM 系统背板 / Win10 窗口级亚克力）。
+    // tint 取主题卡片色、TintOpacity 按强度映射（与 CI 的 BackgroundOpacity 语义一致）。
+    static Control? BuildCompositionMaterial(Control content, CornerRadius cr, int material, Color tint, double intensity)
     {
-        var grid = new Grid();
-        // 仅保留 1px 柔和内描边（卡片轮廓），背板颜色完全交给系统云母。
-        grid.Children.Add(Ring(cr, 1, 0x2E, 0xFF, 0xFF, 0xFF));
-        grid.Children.Add(content);
-        return grid;
+        if (!FloatScheduleCompositionMaterialHost.CanUse(material)) return null;
+        double it = Math.Clamp(intensity, 0, 1);
+        double tintOpacity = material == 1 ? 0.30 + 0.35 * it : 0.34 + 0.24 * it;
+        var ctrl = FloatScheduleCompositionMaterialHost.TryCreate(material, cr, tint, tintOpacity, it);
+        if (ctrl == null) return null;
+        if (!FloatScheduleCompositionMaterialHost.SetChild(ctrl, content)) return null;
+        return ctrl;
     }
 
-    // ===== 编辑器预览：自绘路径（背景透卡由调用方提供，承载被模糊的示例背景）=====
+    /// <summary>
+    /// 该材质是否走 CI 同款 CompositionMaterial（窗口侧据此不再应用 DWM 系统背板 / 窗口级亚克力，
+    /// 因为该库自己会在 Win11 打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入合成笔刷）。
+    /// </summary>
+    public static bool PrefersCompositionMaterial(int material) =>
+        (material == 1 || material == 2) && FloatScheduleCompositionMaterialHost.CanUse(material);
 
+    /// <summary>
+    /// 该材质是否由"窗口内合成材质"接管（Avalonia 12.x 的 CompositionMaterial.Avalonia，或 11.3 的合成材质宿主）。
+    /// 这两种情况窗口都必须保持纯 Transparent，且不能再应用 DWM 系统背板 / 窗口级亚克力。
+    /// </summary>
+    public static bool PrefersNativeCompositionMaterial(int material) =>
+        PrefersCompositionMaterial(material) || FloatScheduleWinUi11MaterialHost.CanUse(material);
+
+    // ===== 编辑器预览：自绘路径（背景透卡由调用方提供，承载被模糊的示例背景）=====
     // 1 云母（预览）：编辑器为不透明窗口，采不到系统云母背板 → 用示例壁纸（轻模糊）近似"壁纸底"，
     //   再叠着色膜 / 亮度膜 / 柔和内描边，观感对齐真实云母（比"重模糊"更近"壁纸着色、非透视模糊"）。
     private static Control BuildMica(Control content, CornerRadius cr, Color tint, double intensity, Control? backdrop)

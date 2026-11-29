@@ -92,11 +92,13 @@ internal static class FloatScheduleNative
     }
 
     /// <summary>期望扩展样式位（唯一事实源，对齐主项目 ComputeDesiredExStyleAv；不设 WS_EX_COMPOSITED——
-    /// 该位与 WS_EX_TRANSPARENT 同写会被系统静默丢弃，导致点击穿透失效）。</summary>
-    public static int ComputeDesiredExStyle(int ex, bool clickThrough, bool preventCapture, int layer)
+    /// 该位与 WS_EX_TRANSPARENT 同写会被系统静默丢弃，导致点击穿透失效）。
+    /// nativeBackdrop=true 且未开穿透时移除 WS_EX_LAYERED：DWM 系统背板（云母 / 桌面亚克力）不会绘制在分层窗口上。
+    /// </summary>
+    public static int ComputeDesiredExStyle(int ex, bool clickThrough, bool preventCapture, int layer, bool nativeBackdrop = false)
     {
         ex |= WS_EX_TOOLWINDOW;
-        bool wantLayered = !preventCapture || clickThrough;
+        bool wantLayered = clickThrough || (!preventCapture && !nativeBackdrop);
         if (wantLayered) ex |= WS_EX_LAYERED;
         else ex &= ~WS_EX_LAYERED;
         if (clickThrough) ex |= WS_EX_TRANSPARENT;

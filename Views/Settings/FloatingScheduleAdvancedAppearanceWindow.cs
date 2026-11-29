@@ -146,7 +146,10 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         var devWarn = FluentAvaloniaCompatibilityHelper.CreateInfoBar();
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Severity", FluentAvaloniaCompatibilityHelper.GetInfoBarSeverityWarning());
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Title", "提示");
-        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Message", "部分高级材质仍在完善中，遇到问题欢迎提出 issue");
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Message",
+            FloatScheduleMaterialApplier.MicaSupported
+                ? "部分高级材质仍在完善中，遇到问题欢迎提出 issue"
+                : "部分高级材质仍在完善中，遇到问题欢迎提出 issue。当前系统没有云母（Windows 11 专属），云母将以双重亚克力呈现（窗口级系统亚克力 + 卡片级系统亚克力，不新增自定义层）");
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "IsOpen", true);
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "IsClosable", true);
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Margin", new Thickness(12, 12, 12, 10));

@@ -20,6 +20,10 @@ public static class FloatScheduleScreenCapture
     const uint WDA_MONITOR = 0x00000001;
     const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     const int SM_REMOTESESSION = 0x1000;
+    const int SM_XVIRTUALSCREEN = 0x4C;
+    const int SM_YVIRTUALSCREEN = 0x4D;
+    const int SM_CXVIRTUALSCREEN = 0x4E;
+    const int SM_CYVIRTUALSCREEN = 0x4F;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
@@ -79,6 +83,37 @@ public static class FloatScheduleScreenCapture
         x = r.Left;
         y = r.Top;
         return true;
+    }
+
+    /// <summary>取窗口矩形的屏幕物理像素尺寸（宽 / 高）。</summary>
+    public static bool TryGetWindowSize(IntPtr hwnd, out int w, out int h)
+    {
+        w = h = 0;
+        if (hwnd == IntPtr.Zero) return false;
+        if (!GetWindowRect(hwnd, out RECT r)) return false;
+        w = r.Right - r.Left;
+        h = r.Bottom - r.Top;
+        return w > 0 && h > 0;
+    }
+
+    /// <summary>
+    /// 该屏幕区域是否**完整**落在虚拟桌面内。
+    /// 【为什么必须校验】隐藏/显示过渡动画会把窗口整体滑到屏幕顶端之外（贴边滑出也一样），此时窗口矩形
+    /// 有一部分在屏幕外，GDI BitBlt 对越界部分只会留空 —— 抓回来的帧于是带一整条纯黑边，
+    /// 而且这种"只黑一部分"的帧能通过全黑判定，会被当成正常背景提交上去（用户看到的"采样异常"）。
+    /// 取不到虚拟桌面尺寸时放行（不阻断采样）。
+    /// </summary>
+    public static bool IsRegionFullyOnScreen(int x, int y, int w, int h)
+    {
+        if (w <= 0 || h <= 0) return false;
+        try
+        {
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if (vw <= 0 || vh <= 0) return true;
+            return x >= vx && y >= vy && x + w <= vx + vw && y + h <= vy + vh;
+        }
+        catch { return true; }
     }
 
     /// <summary>

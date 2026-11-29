@@ -132,6 +132,7 @@ internal static class Program
                 {
                     var n = name.Name ?? "";
                     if (!(n.StartsWith("Avalonia", StringComparison.OrdinalIgnoreCase) ||
+                          n.StartsWith("CompositionMaterial", StringComparison.OrdinalIgnoreCase) ||
                           n.StartsWith("SkiaSharp", StringComparison.OrdinalIgnoreCase) ||
                           n.StartsWith("HarfBuzzSharp", StringComparison.OrdinalIgnoreCase) ||
                           n.StartsWith("Tmds", StringComparison.OrdinalIgnoreCase) ||

@@ -1,0 +1,461 @@
+// Avalonia 11.3 专用的"WinUI 合成材质宿主"：用与 ClassIsland / CompositionMaterial.Avalonia 相同的思路，
+// 把材质画进窗口的 Windows.UI.Composition 视觉树（而不是 DWM 系统背板）：
+//   ① 取出 Avalonia 11.3 Win32 后端的合成器（WinImpl._glSurface → WinUiCompositedWindowSurface._window
+//      → _target / _shared / _visual），在 swapchain 视觉下方插入一个"材质容器视觉"；
+//   ② 容器里放一层 SpriteVisual：系统 backdrop 笔刷 + 模糊/饱和度（云母优先壁纸笔刷；
+//      模糊配方 / 笔刷创建全部复用 Avalonia 自己的 WinUiCompositionUtils，与它的会话材质同一套 recipe）；
+//   ③ 着色层（TintColor × TintOpacity）与 CI 一致，由 Avalonia 在卡片内绘制（原生层只负责"模糊背板"），
+//      这样既不引入自绘噪点/描边层，也避开 11.3 互操作里 CreateColorBrush() 返回裸指针（void*）的问题；
+//   ④ 材质容器按卡片矩形裁圆角（ICompositor5.CreateRoundedRectangleGeometry +
+//      ICompositor6.CreateGeometricClipWithGeometry），并随窗口布局实时跟随；
+//   ⑤ Win11 下同时持有 DWMWA_USE_HOSTBACKDROPBRUSH（与 CompositionMaterial.Avalonia 的 HostBackdropPolicy 同款），
+//      否则 host backdrop 笔刷只会采到窗口自身内容而不是桌面。
+// 全部通过反射访问 Avalonia 11.3 的内部/原生互操作类型（这些类型不是 public API），任何一步失败即返回 false，
+// 由调用方回退到系统原生背板（DWM 系统背板 / Win10 窗口级亚克力）。
+using System;
+using System.Linq;
+using System.Numerics;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+
+namespace AdvancedTimeIsland.Shared.FloatingSchedule;
+
+/// <summary>Avalonia 11.3 上的 WinUI 合成材质宿主（云母 / 亚克力）。</summary>
+public static class FloatScheduleWinUi11MaterialHost
+{
+    static Session? _session;
+
+    static readonly bool _supported = Probe();
+
+    /// <summary>最近一次失败原因（诊断用：宿主日志会带上它）。</summary>
+    public static string? LastError { get; internal set; }
+
+    /// <summary>运行中判定不可用（窗口合成器拿不到 / 反射成员缺失）→ 本进程内不再尝试，回退系统原生背板。</summary>
+    public static bool Unavailable { get; private set; }
+
+    /// <summary>标记不可用并通知调用方重渲染一次（回退到 DWM 系统背板 / Win10 窗口级亚克力）。</summary>
+    public static void MarkUnavailable()
+    {
+        Unavailable = true;
+        Detach();
+        try { OnUnavailable?.Invoke(); } catch { }
+    }
+
+    /// <summary>不可用时触发（调用方重渲染 → 窗口侧重新应用系统原生背板）。</summary>
+    public static Action? OnUnavailable { get; set; }
+
+    /// <summary>当前 Avalonia 是否为可复刻的 11.3.x（12.x 请走 CompositionMaterial.Avalonia）。</summary>
+    public static bool IsSupported => _supported;
+
+    /// <summary>当前是否可尝试（系统 + Avalonia 版本 + 反射成员齐备）。</summary>
+    public static bool Available => _supported && !Unavailable;
+
+    /// <summary>该材质是否应走本宿主（1 云母 / 2 亚克力）。</summary>
+    public static bool CanUse(int material) => Available && (material == 1 || material == 2);
+
+    /// <summary>
+    /// 窗口的 WinUI 合成器是否已就绪（首帧渲染后才创建 WinUiCompositedWindow）。
+    /// 未就绪时调用方应"本次回退、稍后重试"，不要标记为不可用。
+    /// </summary>
+    public static bool IsWindowReady(TopLevel topLevel) => _supported && !Unavailable && Session.IsReady(topLevel);
+
+    /// <summary>
+    /// 把材质挂到指定窗口（幂等：同一窗口同材质重复调用只更新跟踪）。
+    /// 需要窗口已 Show（合成器与 swapchain 视觉在首帧后存在）。着色层由调用方在 Avalonia 层绘制。
+    /// Win10 没有云母（也没有模糊壁纸笔刷）→ 用"双重亚克力"：窗口级亚克力（AccentPolicy，见
+    /// <see cref="FloatScheduleNativeBackdrop"/>）+ 卡片级合成亚克力（本宿主），两者叠加出接近云母的不透明度。
+    /// </summary>
+    public static bool TryAttach(TopLevel topLevel, Control card, int material, double cornerRadius, Color tint, double intensity)
+    {
+        if (!CanUse(material)) return false;
+        try
+        {
+            if (_session != null && _session.IsFor(topLevel, card) && _session.Material == material)
+                return true;
+            Detach();   // 窗口变更 / 材质变化（云母 ↔ 亚克力）→ 重建
+            var s = Session.TryCreate(topLevel, card, material, cornerRadius, tint, intensity);
+            if (s == null) return false;
+            _session = s;
+            return true;
+        }
+        catch (Exception ex) { LastError = "TryAttach: " + ex.Message; Detach(); return false; }
+    }
+
+    /// <summary>卸载材质（切换材质 / 窗口关闭 / 回退到系统背板时调用）。</summary>
+    public static void Detach()
+    {
+        var s = _session;
+        _session = null;
+        try { s?.Dispose(); } catch { }
+    }
+
+    static bool Probe()
+    {
+        try
+        {
+            var win32 = typeof(Avalonia.Win32PlatformOptions).Assembly;
+            var ver = win32.GetName().Version;
+            // 只复刻 11.3.x：12.x 的私有 ABI 不同，且 12.x 直接复用 CompositionMaterial.Avalonia
+            if (ver == null || ver.Major != 11 || ver.Minor != 3) return false;
+            if (!OperatingSystem.IsWindows()) return false;
+            return Session.ProbeTypes(win32);
+        }
+        catch (Exception ex) { LastError = "Probe: " + ex.Message; return false; }
+    }
+
+    /// <summary>单窗口材质会话：持有材质容器视觉（模糊背板）、圆角裁剪与布局跟随。</summary>
+    sealed class Session : IDisposable
+    {
+        // ===== 反射类型（Avalonia.Win32 内部互操作类型）=====
+        static Type? tCompositor, tCompositor5, tCompositor6, tWallpaperBrush;
+        static Type? tContainerVisual, tVisualCollection, tVisual, tVisual2;
+        static Type? tCompositionBrush, tTarget, tRoundedGeometry, tGeometry, tClip;
+        static Type? tSurface, tWindow, tShared, tUtils;
+        static MethodInfo? qI;
+
+        const string Ns = "Avalonia.Win32.WinRT.";
+
+        public static bool ProbeTypes(Assembly win32)
+        {
+            try
+            {
+                Type Req(string name) => win32.GetType(Ns + name, true)!;
+                tCompositor = Req("ICompositor");
+                tCompositor5 = Req("ICompositor5");
+                tCompositor6 = Req("ICompositor6");
+                tWallpaperBrush = Req("ICompositorWithBlurredWallpaperBackdropBrush");
+                tContainerVisual = Req("IContainerVisual");
+                tVisualCollection = Req("IVisualCollection");
+                tVisual = Req("IVisual");
+                tVisual2 = Req("IVisual2");
+                tCompositionBrush = Req("ICompositionBrush");
+                tTarget = Req("ICompositionTarget");
+                tRoundedGeometry = Req("ICompositionRoundedRectangleGeometry");
+                tGeometry = Req("ICompositionGeometry");
+                tClip = Req("ICompositionClip");
+                tSurface = win32.GetType(Ns + "Composition.WinUiCompositedWindowSurface", true)!;
+                tWindow = win32.GetType(Ns + "Composition.WinUiCompositedWindow", true)!;
+                tShared = win32.GetType(Ns + "Composition.WinUiCompositionShared", true)!;
+                tUtils = win32.GetType(Ns + "Composition.WinUiCompositionUtils", true)!;
+
+                // MicroComRuntime 在独立的 MicroCom.Runtime 程序集里（Avalonia 的 WinRT 互操作依赖它）：
+                // 按"已加载 → 按名字加载"两段查找，避免编译期依赖，也避免猜错程序集名导致整个宿主被判不可用。
+                Type? runtimeType = null;
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    runtimeType = asm.GetType("MicroCom.Runtime.MicroComRuntime", false);
+                    if (runtimeType != null) break;
+                }
+                foreach (var asmName in new[] { "MicroCom.Runtime", "Avalonia.MicroCom" })
+                {
+                    if (runtimeType != null) break;
+                    try { runtimeType = Assembly.Load(asmName).GetType("MicroCom.Runtime.MicroComRuntime", false); } catch { }
+                }
+                qI = runtimeType?
+                    .GetMethods(BindingFlags.Public | BindingFlags.Static)
+                    .FirstOrDefault(m => m.Name == "QueryInterface" && m.IsGenericMethodDefinition);
+                return qI != null;
+            }
+            catch (Exception ex) { LastError = "ProbeTypes: " + ex.Message; return false; }
+        }
+
+        readonly TopLevel _topLevel;
+        readonly Control _card;
+        readonly object _syncRoot;
+        readonly object _rootChildren;
+        readonly object _hostVisual;
+        readonly object _hostContainer;
+        readonly object _blurVisual;
+        readonly object? _baseBrush;
+        readonly object? _clip;
+        readonly object? _geometry;         // ICompositionGeometry（供 CreateGeometricClipWithGeometry）
+        readonly object? _roundedGeometry;  // ICompositionRoundedRectangleGeometry（SetCornerRadius / SetSize）
+        readonly IntPtr _hwnd;
+        readonly bool _ownsHostBackdrop;
+        readonly bool _ownsAccentUnderlay;
+        readonly int _material;
+        PixelRect _lastRect = new(-1, -1, 0, 0);
+
+        Session(TopLevel topLevel, Control card, int material, object syncRoot, object rootChildren,
+            object hostContainer, object hostVisual, object blurVisual, object? baseBrush,
+            object? clip, object? geometry, object? roundedGeometry, IntPtr hwnd, bool ownsHostBackdrop, bool ownsAccentUnderlay)
+        {
+            _topLevel = topLevel;
+            _card = card;
+            _material = material;
+            _syncRoot = syncRoot;
+            _rootChildren = rootChildren;
+            _hostContainer = hostContainer;
+            _hostVisual = hostVisual;
+            _blurVisual = blurVisual;
+            _baseBrush = baseBrush;
+            _clip = clip;
+            _geometry = geometry;
+            _roundedGeometry = roundedGeometry;
+            _hwnd = hwnd;
+            _ownsHostBackdrop = ownsHostBackdrop;
+            _ownsAccentUnderlay = ownsAccentUnderlay;
+            _topLevel.LayoutUpdated += OnLayoutUpdated;
+            UpdateRect();
+        }
+
+        public int Material => _material;
+
+        public bool IsFor(TopLevel topLevel, Control card) => ReferenceEquals(_topLevel, topLevel) && ReferenceEquals(_card, card);
+
+        public static bool IsReady(TopLevel topLevel)
+        {
+            try
+            {
+                var platform = topLevel.PlatformImpl;
+                if (platform == null) return false;
+                var surface = Field(platform, "_glSurface");
+                if (surface == null || tSurface == null || !tSurface.IsInstanceOfType(surface)) return false;
+                return Field(surface, "_window") != null;
+            }
+            catch (Exception ex) { LastError = "IsReady: " + ex.Message; return false; }
+        }
+
+        public static Session? TryCreate(TopLevel topLevel, Control card, int material, double cornerRadius, Color tint, double intensity)
+        {
+            object? container = null, hostVisual = null, blurVisual = null, baseBrush = null;
+            object? clip = null, geometry = null, roundedGeometry = null;
+            bool ownsHostBackdrop = false;
+            bool ownsAccentUnderlay = false;
+            try
+            {
+                var platform = topLevel.PlatformImpl;
+                if (platform == null) return null;
+                var surface = Field(platform, "_glSurface");
+                if (surface == null || tSurface == null || !tSurface.IsInstanceOfType(surface)) return null;
+                var window = Field(surface, "_window");
+                if (window == null || tWindow == null || !tWindow.IsInstanceOfType(window)) return null;
+                var target = Field(window, "_target");
+                var shared = Field(window, "_shared");
+                var swapchainVisual = Field(window, "_visual");
+                if (target == null || shared == null || swapchainVisual == null) return null;
+
+                var compositor = Property(shared, tShared!, "Compositor");
+                var syncRoot = Property(shared, tShared!, "SyncRoot");
+                if (compositor == null || syncRoot == null) return null;
+
+                var rootVisual = Property(target, tTarget!, "Root");
+                if (rootVisual == null) return null;
+                var rootContainer = QI(rootVisual, tContainerVisual!);
+                var rootChildren = Property(rootContainer, tContainerVisual!, "Children");
+                if (rootChildren == null) return null;
+
+                // 材质容器（绝对尺寸 + 偏移，由 UpdateRect 跟随卡片矩形）
+                container = Invoke(compositor, tCompositor!, "CreateContainerVisual");
+                if (container == null) return null;
+                hostVisual = QI(container, tVisual!);
+                var hostChildren = Property(container, tContainerVisual!, "Children");
+                if (hostChildren == null) return null;
+
+                // 模糊背板：云母优先"模糊壁纸"笔刷，亚克力用系统 backdrop + 模糊/饱和度（Avalonia 自身 recipe）
+                baseBrush = CreateBackdropBrush(compositor, material);
+                if (baseBrush == null) return null;
+                blurVisual = InvokeStatic(tUtils!, "CreateBlurVisual", compositor, baseBrush);
+                if (blurVisual == null) return null;
+                Invoke(blurVisual, tVisual!, "SetIsVisible", 1);
+                // 让模糊视觉随容器尺寸铺满（容器尺寸 = 卡片矩形）
+                var blurVisual2 = QI(blurVisual, tVisual2!);
+                Invoke(blurVisual2, tVisual2!, "SetRelativeSizeAdjustment", new Vector2(1f, 1f));
+                Invoke(hostChildren, tVisualCollection!, "InsertAtTop", blurVisual);
+
+                // 圆角裁剪（几何尺寸在 UpdateRect 里随矩形同步）
+                var compositor5 = QI(compositor, tCompositor5!);
+                var rounded = Invoke(compositor5, tCompositor5!, "CreateRoundedRectangleGeometry");
+                if (rounded != null)
+                {
+                    roundedGeometry = QI(rounded, tRoundedGeometry!);
+                    Invoke(roundedGeometry, tRoundedGeometry!, "SetCornerRadius", new Vector2((float)cornerRadius, (float)cornerRadius));
+                    geometry = QI(rounded, tGeometry!);
+                    var compositor6 = QI(compositor, tCompositor6!);
+                    var clipObj = Invoke(compositor6, tCompositor6!, "CreateGeometricClipWithGeometry", geometry);
+                    if (clipObj != null)
+                    {
+                        clip = QI(clipObj, tClip!);
+                        Invoke(hostVisual, tVisual!, "SetClip", clip);
+                    }
+                }
+
+                var hwnd = topLevel.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                // Win11：持有 DWMWA_USE_HOSTBACKDROPBRUSH，让 host backdrop 笔刷采样桌面
+                if (hwnd != IntPtr.Zero && FloatScheduleNativeBackdrop.DwmBackdropSupported)
+                {
+                    FloatScheduleNativeBackdrop.SetHostBackdropBrush(hwnd, true);
+                    ownsHostBackdrop = true;
+                }
+                // Win10 的"云母"：系统既没有壁纸笔刷也没有云母背板 → 双重亚克力。
+                //   第一层 = 窗口级亚克力（AccentPolicy，桌面模糊 + 主题着色）；
+                //   第二层 = 卡片级合成亚克力（本宿主，见上方的 blur 视觉）。
+                if (hwnd != IntPtr.Zero && material == 1 && !FloatScheduleNativeBackdrop.DwmBackdropSupported
+                    && FloatScheduleNativeBackdrop.AccentAcrylicSupported)
+                {
+                    uint argb = ((uint)255 << 24) | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
+                    bool dark = (tint.R * 0.299 + tint.G * 0.587 + tint.B * 0.114) / 255.0 < 0.5;
+                    ownsAccentUnderlay =
+                        FloatScheduleNativeBackdrop.Apply(hwnd, 1, dark, argb, intensity, 0) != FloatScheduleNativeBackdrop.ResultNone;
+                }
+
+                var session = new Session(topLevel, card, material, syncRoot, rootChildren,
+                    container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop, ownsAccentUnderlay);
+
+                lock (syncRoot)
+                {
+                    Invoke(rootChildren, tVisualCollection!, "InsertBelow", hostVisual, swapchainVisual);
+                }
+                session.UpdateRect();
+                return session;
+            }
+            catch (Exception ex)
+            {
+                LastError = "TryCreate: " + ex.Message;
+                try { if (ownsHostBackdrop) FloatScheduleNativeBackdrop.SetHostBackdropBrush(topLevel.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero, false); } catch { }
+                return null;
+            }
+        }
+
+        void OnLayoutUpdated(object? sender, EventArgs e) => UpdateRect();
+
+        /// <summary>按卡片在当前窗口内的矩形更新材质容器的偏移 / 尺寸 / 裁剪几何。</summary>
+        void UpdateRect()
+        {
+            try
+            {
+                if (_topLevel.TryGetPlatformHandle()?.Handle is not { } h || h == IntPtr.Zero) return;
+                var scale = _topLevel.RenderScaling <= 0 ? 1 : _topLevel.RenderScaling;
+                var pos = _card.TranslatePoint(new Point(0, 0), _topLevel);
+                if (pos == null) return;
+                var size = _card.Bounds.Size;
+                if (size.Width <= 0 || size.Height <= 0) return;
+                var rect = new PixelRect(
+                    (int)Math.Round(pos.Value.X * scale), (int)Math.Round(pos.Value.Y * scale),
+                    Math.Max(1, (int)Math.Round(size.Width * scale)), Math.Max(1, (int)Math.Round(size.Height * scale)));
+                if (rect == _lastRect) return;
+                _lastRect = rect;
+
+                lock (_syncRoot)
+                {
+                    // 11.3 的 IVisual.SetOffset 是 Vector3（xyz），SetSize 是 Vector2
+                    Invoke(_hostVisual, tVisual!, "SetOffset", new Vector3(rect.X, rect.Y, 0));
+                    Invoke(_hostVisual, tVisual!, "SetSize", new Vector2(rect.Width, rect.Height));
+                    if (_roundedGeometry != null)
+                        Invoke(_roundedGeometry, tRoundedGeometry!, "SetSize", new Vector2(rect.Width, rect.Height));
+                }
+            }
+            catch (Exception ex) { LastError = "UpdateRect: " + ex.Message; }
+        }
+
+        public void Dispose()
+        {
+            try { _topLevel.LayoutUpdated -= OnLayoutUpdated; } catch { }
+            try
+            {
+                lock (_syncRoot)
+                {
+                    Invoke(_rootChildren, tVisualCollection!, "Remove", _hostVisual);
+                    DisposeObj(_clip);
+                    DisposeObj(_geometry);
+                    DisposeObj(_roundedGeometry);
+                    DisposeObj(_baseBrush);
+                    DisposeObj(_blurVisual);
+                    DisposeObj(_hostVisual);
+                    DisposeObj(_hostContainer);
+                }
+            }
+            catch { }
+            if (_ownsHostBackdrop)
+            {
+                try { FloatScheduleNativeBackdrop.SetHostBackdropBrush(_hwnd, false); } catch { }
+            }
+            if (_ownsAccentUnderlay)
+            {
+                // 归还窗口级亚克力（第一层），避免切回其它材质后窗口仍带一层桌面模糊
+                try { FloatScheduleNativeBackdrop.Apply(_hwnd, 0, false, 0, 0, 0); } catch { }
+            }
+        }
+
+        // ===== 反射辅助 =====
+
+        static object? CreateBackdropBrush(object compositor, int material)
+        {
+            if (material == 1 && FloatScheduleNativeBackdrop.DwmBackdropSupported)
+            {
+                try
+                {
+                    var wallpaper = QI(compositor, tWallpaperBrush!);
+                    var brush = Invoke(wallpaper, tWallpaperBrush!, "TryCreateBlurredWallpaperBackdropBrush");
+                    if (brush != null)
+                    {
+                        var q = QI(brush, tCompositionBrush!);
+                        if (q != null) return q;
+                    }
+                }
+                catch (Exception ex) { LastError = "壁纸笔刷失败：" + ex.Message; }
+            }
+            // 注意：必须用 Avalonia 自己的单段模糊笔刷（σ=30）。
+            // 曾经改成"串联两段高斯模糊"来放大半径，实测会让宿主直接卡死（整卡模糊负载翻倍，合成线程被拖死），已回退。
+            var acrylic = InvokeStatic(tUtils!, "CreateAcrylicBlurBackdropBrush", compositor);
+            return acrylic == null ? null : QI(acrylic, tCompositionBrush!);
+        }
+
+        static object? QI(object? value, Type interfaceType)
+        {
+            if (value == null || qI == null) return null;
+            return qI.MakeGenericMethod(interfaceType).Invoke(null, new[] { value });
+        }
+
+        static void DisposeObj(object? value)
+        {
+            try { (value as IDisposable)?.Dispose(); } catch { }
+        }
+
+        static object? Field(object target, string name)
+        {
+            var t = target.GetType();
+            while (t != null)
+            {
+                var f = t.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (f != null) return f.GetValue(target);
+                t = t.BaseType;
+            }
+            return null;
+        }
+
+        static object? Property(object? target, Type type, string name)
+        {
+            if (target == null) return null;
+            var prop = type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return prop?.GetValue(target);
+        }
+
+        static object? Invoke(object? target, Type type, string name, params object?[] args)
+        {
+            if (target == null) return null;
+            var method = type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .FirstOrDefault(m => m.Name == name && m.GetParameters().Length == args.Length);
+            if (method == null)
+            {
+                LastError = $"缺少成员 {type.Name}.{name}/{args.Length}";
+                return null;
+            }
+            return method.Invoke(target, args);
+        }
+
+        static object? InvokeStatic(Type type, string name, params object?[] args)
+        {
+            var method = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                .FirstOrDefault(m => m.Name == name && m.GetParameters().Length == args.Length);
+            if (method == null)
+            {
+                LastError = $"缺少静态成员 {type.Name}.{name}/{args.Length}";
+                return null;
+            }
+            return method.Invoke(null, args);
+        }
+    }
+}
