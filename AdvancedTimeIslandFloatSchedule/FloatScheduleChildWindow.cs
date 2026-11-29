@@ -87,6 +87,9 @@ internal sealed class FloatScheduleChildWindow : Window
         _card.PointerCaptureLost += Card_PointerCaptureLost;
 
         Opened += OnOpened;
+        // 【材质即时生效】WinUI 合成器在窗口首帧之后才创建：窗口一打开就重渲染一次，
+        //   让 11.3 合成材质宿主在第一帧就挂上亚克力 / 云母（否则要等下一次模型推送）。
+        Opened += (_, _) => { try { if (_lastModel != null) RenderModel(_lastModel); } catch { } };
         PositionChanged += OnPositionChanged;
         // 【修复：贴边隐藏后内容变矮/变窄 → 窗口整块跑出屏幕】
         //   悬浮窗 SizeToContent：内容变化会改变窗口尺寸，而贴边隐藏位是按旧尺寸算的（left/top 含"减尺寸"项），
@@ -109,6 +112,11 @@ internal sealed class FloatScheduleChildWindow : Window
         };
         // 11.3 合成材质宿主判定不可用 → 同样重渲染一次，回退系统原生背板。
         FloatScheduleWinUi11MaterialHost.OnUnavailable = () =>
+        {
+            try { if (_lastModel != null) RenderModel(_lastModel); } catch { }
+        };
+        // 合成器首帧就绪 → 立刻重渲染，让亚克力 / 云母在启动时就挂上
+        FloatScheduleWinUi11MaterialHost.OnRetry = () =>
         {
             try { if (_lastModel != null) RenderModel(_lastModel); } catch { }
         };

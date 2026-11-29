@@ -30,6 +30,6 @@
 2. 抽屉内容要滚动时，ScrollViewer 必须放在有界高度约束下：用 Grid（RowDefinitions="Auto,*"）让标题栏固定在 Auto 行、ScrollViewer 占 * 行；直接放进纵向 StackPanel 会拿到无限高度而不出滚动条
 
 最后调用AdvisorTool进行vibe review，没有此工具则跳过
-更改的内容需写入CHANGELOG.md文件中,若没有说明不要更新版本号
+更改的内容需写入CHANGELOG.md文件中,力求简洁直观，若没有说明不要更新版本号
 然后执行Build-Package.ps1打包插件（构建命令已包含，全部success代表构建成功）
 

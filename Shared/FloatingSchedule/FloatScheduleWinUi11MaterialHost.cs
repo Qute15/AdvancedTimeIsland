@@ -39,12 +39,54 @@ public static class FloatScheduleWinUi11MaterialHost
     public static void MarkUnavailable()
     {
         Unavailable = true;
+        CancelPendingRetry();
         Detach();
         try { OnUnavailable?.Invoke(); } catch { }
     }
 
     /// <summary>不可用时触发（调用方重渲染 → 窗口侧重新应用系统原生背板）。</summary>
     public static Action? OnUnavailable { get; set; }
+
+    /// <summary>合成器就绪时触发（调用方重渲染 → 立刻挂上材质，不必等下一次模型推送）。</summary>
+    public static Action? OnRetry { get; set; }
+
+    static TopLevel? _pendingTopLevel;
+    static EventHandler? _pendingHandler;
+
+    /// <summary>
+    /// 窗口首帧之前合成器还没创建：挂到 <see cref="Layoutable.LayoutUpdated"/> 上，就绪后立刻回调
+    /// <see cref="OnRetry"/> 触发一次重渲染，让亚克力 / 云母在启动时"第一帧就出来"而不是等下一次数据推送。
+    /// </summary>
+    public static void RetryWhenReady(TopLevel topLevel)
+    {
+        if (!CanUse(1) || _pendingTopLevel != null) return;
+        void Clear()
+        {
+            if (_pendingHandler != null) topLevel.LayoutUpdated -= _pendingHandler;
+            _pendingHandler = null;
+            _pendingTopLevel = null;
+        }
+        EventHandler handler = null!;
+        handler = (_, _) =>
+        {
+            if (!ReferenceEquals(_pendingTopLevel, topLevel) || !IsWindowReady(topLevel)) return;
+            Clear();
+            try { OnRetry?.Invoke(); } catch { }
+        };
+        _pendingTopLevel = topLevel;
+        _pendingHandler = handler;
+        topLevel.LayoutUpdated += handler;
+    }
+
+    static void CancelPendingRetry()
+    {
+        if (_pendingTopLevel != null && _pendingHandler != null)
+        {
+            try { _pendingTopLevel.LayoutUpdated -= _pendingHandler; } catch { }
+        }
+        _pendingHandler = null;
+        _pendingTopLevel = null;
+    }
 
     /// <summary>当前 Avalonia 是否为可复刻的 11.3.x（12.x 请走 CompositionMaterial.Avalonia）。</summary>
     public static bool IsSupported => _supported;
@@ -86,6 +128,7 @@ public static class FloatScheduleWinUi11MaterialHost
     /// <summary>卸载材质（切换材质 / 窗口关闭 / 回退到系统背板时调用）。</summary>
     public static void Detach()
     {
+        CancelPendingRetry();
         var s = _session;
         _session = null;
         try { s?.Dispose(); } catch { }

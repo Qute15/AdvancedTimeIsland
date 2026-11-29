@@ -169,8 +169,13 @@ public static class FloatScheduleMaterialApplier
         if (!FloatScheduleWinUi11MaterialHost.CanUse(material)) return null;
         var top = TopLevel.GetTopLevel(card);
         if (top == null) return null;   // 窗口尚未就绪：本次先回退（不标记不可用，下一次渲染再试）
-        // 首帧之前 WinUiCompositedWindow 还没创建：同样只回退、稍后重试，避免误判为"不可用"。
-        if (!FloatScheduleWinUi11MaterialHost.IsWindowReady(top)) return null;
+        // 首帧之前 WinUiCompositedWindow 还没创建：注册一次性重试，合成器一就绪立刻重渲染并挂上材质，
+        // 避免启动后要等下一次数据推送（约 1 秒）才看到亚克力 / 云母。
+        if (!FloatScheduleWinUi11MaterialHost.IsWindowReady(top))
+        {
+            FloatScheduleWinUi11MaterialHost.RetryWhenReady(top);
+            return null;
+        }
         double it = Math.Clamp(intensity, 0, 1);
         if (!FloatScheduleWinUi11MaterialHost.TryAttach(top, card, material, cr.TopLeft, tint, it))
         {

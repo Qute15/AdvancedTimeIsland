@@ -1701,6 +1701,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
             // 【系统材质背板】DWM / 窗口着色 API 只接受真实 HWND：窗口 Show 出句柄后必须重放一次，
             //   否则首次创建窗口时（句柄尚未创建）云母/亚克力只能退回 Avalonia 自带透明级别。
             try { ApplyWindowTransparencyAv(); } catch { }
+            // 【材质即时生效】WinUI 合成器在窗口首帧之后才创建：这里立刻重渲染一次，让 11.3 合成材质宿主
+            // 在第一帧就挂上亚克力 / 云母（否则要等下一次数据推送，启动时会明显晚一拍）。
+            try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
             // 初次打开时强制应用点击穿透 + 指针淡化（Host 可能在打开前就保存了配置；
             //  非 Windows 平台下 Win 分支不执行，由此方法走 IsHitTestVisible 跨平台兜底）
             ApplyClickThrough();
@@ -1787,6 +1790,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         FloatScheduleWinUi11MaterialHost.OnUnavailable = () =>
         {
             try { _logger.LogWarning("悬浮窗材质：Avalonia 11.3 合成材质不可用，已回退系统原生背板。原因：{Reason}", FloatScheduleWinUi11MaterialHost.LastError); } catch { }
+            try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
+        };
+        // 合成器首帧就绪 → 立刻重渲染，让亚克力 / 云母在启动时就挂上（不用等下一次数据推送）
+        FloatScheduleWinUi11MaterialHost.OnRetry = () =>
+        {
             try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
         };
 
