@@ -5488,10 +5488,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 double hz = _settings.FloatingScheduleGlassSampleRateHz;
                 // 【拖动时自动提速】拖动中窗口在快速移动，30Hz（33ms 间隔）会直接变成肉眼可见的滞后；
                 // 这里在拖动期间兜底到 120Hz（用户本就设得更高则保持更高）。
-                if (IsGlassVSyncActiveAv()) hz = Math.Max(hz, 120.0);
-                // Issue #14：Win10 云母/亚克力近似只跟随壁纸与窗口位置变化，4Hz 足够，
-                // 不按液态玻璃的高频抓屏跑（省 CPU，也减少捕获亲和性被反复改写）。
-                if (ResolveMaterialAv() != 3) hz = Math.Min(hz, 4.0);
+                // Issue #14 续：Win10 云母/亚克力近似同样依赖抓屏背景，必须一起提速，
+                // 否则窗口在动、背景每 250ms 才跳一次（用户反馈"背景一卡一卡"）。
+                if (_dragActiveAv) hz = Math.Max(hz, 120.0);
                 return hz;
             },
             () => SampleGlassBackdropAv());   // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
@@ -5522,7 +5521,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try
         {
             if (!_settings.FloatingScheduleGlassVSync) return;   // 用户关闭 → 保持"立即提交"的旧路径
-            if (ResolveMaterialAv() != 3) return;                // 非液态玻璃：背景不随拖动重绘，无不同步问题
+            // Issue #14 续：Win10 云母/亚克力近似也走抓屏背景、拖动时同样按 120Hz 重采，
+            // 位置提交必须与背景换图落在同一渲染帧，否则窗口动、背景滞后一帧 → 肉眼可见抖动。
+            if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv())) return;
             if (_window == null) return;
             if (_glassVSyncPacerAv is { IsRunning: true }) return;
             _glassVSyncPacerAv = new FloatScheduleRenderFrameSync(_window, OnGlassVSyncFrameAv);
