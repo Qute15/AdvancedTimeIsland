@@ -290,9 +290,10 @@ internal sealed class FloatScheduleChildWindow : Window
         if (_glassTicker != null) return;
         // 高精度节拍器替代 DispatcherTimer：后者 Windows 后端粒度约 15.6ms，240Hz 会被硬卡到 60Hz 上下。
         _glassTicker = new FloatScheduleHighResTicker(
-            // 【采样率自动跟随显示器刷新率】设置值只当**下限**：30Hz 在 120Hz 屏上就是"每 4 帧才动一次"，
-            //   观感上像玻璃坏了。抓帧改成只抓边缘带之后单帧成本大幅下降，跟到刷新率不会更吃 CPU。
-            () => FloatScheduleScreenCapture.EffectiveSampleHz(_snap.GlassSampleRateHz, _glassHwnd, _dragActive),
+            // 【采样率与拖动保持一致】静止时也按 120Hz 采样，不再回落到设置里的 30Hz：
+            //   30Hz 是"背景每 33ms 才更新一次"，观感上像玻璃坏了，而不是像帧率低；
+            //   抓帧 + 折射本身是毫秒级，120Hz 的代价可以接受。
+            () => Math.Max(_snap.GlassSampleRateHz, 120.0),
             () => SampleGlassBackdrop());    // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
                                              // 若采样还要先 Post 回 UI 排队，背景就会明显滞后于窗口位置
         _ = RefreshGlassBackdropAsync();     // 先把采样参数（句柄/尺寸/DPI）填进缓存

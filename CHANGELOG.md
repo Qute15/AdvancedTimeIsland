@@ -1,5 +1,8 @@
 ## [2.0.7.1]
 
+### 优化
+- **液态玻璃采样率与拖动保持一致（仅 Avalonia 版）**：此前静止时按设置值（默认 30Hz）采样、仅拖动时才兜底到 120Hz，于是静止状态下背景每 33ms 才更新一次，玻璃里的画面明显"步进"（观感上像玻璃坏了，而不是像帧率低）。现在采样率固定取 `max(设置值, 120Hz)`，静止与拖动一致；抓帧 + 折射本身是毫秒级，代价可接受。WPF 版按维护约定未同步此变更。
+
 ### 修复
 - **修复 net10（ClassIsland 2.1 / Misha，Avalonia 12）上云母 / 亚克力一路回退到系统 DWM（仅 Avalonia 版）**：`CompositionMaterial.Avalonia` 由宿主加载在自己的 AssemblyLoadContext 里，插件自己的 ALC 用 `Assembly.Load("CompositionMaterial.Avalonia")` 会直接 FileNotFound，探测失败即被判"库不可用"，于是 net10 上永远走 DWM（net8/CI 2.0 侧被 11.3 合成材质宿主接住，所以只有 net10 异常）。现在探测顺序改为：**先扫已加载程序集**（宿主主界面肯定已加载该库）→ `Assembly.Load` → 从插件目录及其上级目录（宿主 app 目录）`LoadFrom`；探测失败不再永久缓存（最多重试 20 次，覆盖启动早期的时序问题）。另把"原生材质是否激活"的判定从"Loaded 后查一次"改为最多查 4 次（间隔 400ms，共约 1.2s）再判死，并记录具体原因到日志（`悬浮窗材质：CompositionMaterial.Avalonia 未激活…原因：…`）。
 - **提升悬浮窗材质的健壮性，避免"运行一会儿后变全透明且不回退"（仅 Avalonia 版）**：此前窗口侧只要"理论上该走合成材质"就会跳过 DWM 系统背板，一旦材质在运行中丢失（窗口重建了 WinUI 合成窗口 / 根视觉换了实例 / 库的 `IsNativeMaterialActive` 变 false），就变成既没材质也没背板的全透明窗口，而且不会再回退。现在 ① 窗口侧只在**材质确实挂上**（`FloatScheduleMaterialApplier.MaterialAttached`）时才跳过系统背板，否则立刻补 DWM / 窗口级亚克力；② 11.3 合成材质宿主每帧校验挂载点是否失效（`_glSurface` / `WinUiCompositedWindow` / 根视觉 `Children` 是否换了实例），失效即卸载并重挂，连续 5 次仍失效才放弃；③ 挂载失败不再"一次失败就永久回退"，最多重试 3 次；④ `CompositionMaterial.Avalonia` 路径加 2 秒巡检，失活先重建材质控件挽救（最多 2 次），仍失败才回退系统背板，并记录具体原因。WPF 版按维护约定未同步此变更。

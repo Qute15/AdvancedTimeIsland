@@ -244,7 +244,7 @@ public class PluginSettings : INotifyPropertyChanged
     private bool _floatingScheduleJellyEnabled = false;
     private double _floatingScheduleCornerRadius = 8.0;      // 用户决议 Q-A：默认 8px，保持现状观感
     private double _floatingScheduleMaterialIntensity = 0.5; // 效果强度 0~1（云母着色膜浓度、亚克力模糊度、液态玻璃折射度）
-    private double _floatingScheduleGlassSampleRateHz = 30.0; // 液态玻璃真折射背景的采样率下限（Hz，1~240；实际自动跟到屏幕刷新率）
+    private double _floatingScheduleGlassSampleRateHz = 30.0; // 液态玻璃真折射背景的采样率（Hz，1~240）
     private FloatingScheduleGlassCaptureMode _floatingScheduleGlassCaptureMode = FloatingScheduleGlassCaptureMode.GdiBitBlt;
     private bool _floatingScheduleGlassVSync = true;            // 液态玻璃拖动位移与渲染帧同步（位移与背景在同一渲染帧提交）
     private string _floatingScheduleCustomBackgroundPath = "";
@@ -1189,8 +1189,8 @@ public class PluginSettings : INotifyPropertyChanged
         }
     }
 
-    /// <summary>【液态玻璃】真折射背景的采样率**下限**（Hz，1~240，默认 30）：实际采样率会自动跟到显示器刷新率
-    /// （取两者较大值，最高 144Hz）—— 采样率低于刷新率时玻璃里的画面是"步进"的，观感上像玻璃坏了。</summary>
+    /// <summary>【液态玻璃】真折射背景的采样率（Hz，1~240，默认 30）：越高越跟手；实际采样率不低于 120Hz
+    /// （与拖动时一致，因为低于刷新率时玻璃里的画面是"步进"的，观感上像玻璃坏了）。</summary>
     public double FloatingScheduleGlassSampleRateHz
     {
         get => _floatingScheduleGlassSampleRateHz;

@@ -5494,9 +5494,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // 高精度节拍器替代 DispatcherTimer：后者 Windows 后端粒度约 15.6ms，240Hz 会被硬卡到 60Hz 上下。
         // 采样仍在 UI 线程发起、抓帧折射仍在后台线程（见 RefreshGlassBackdropAvAsync）。
         _glassTickerAv = new FloatScheduleHighResTicker(
-            // 【采样率自动跟随显示器刷新率】设置值只当**下限**（理由见 FloatScheduleScreenCapture.EffectiveSampleHz）
-            () => FloatScheduleScreenCapture.EffectiveSampleHz(
-                _settings.FloatingScheduleGlassSampleRateHz, _glassHwndAv, IsGlassVSyncActiveAv()),
+            // 【采样率与拖动保持一致】静止时也按 120Hz 采样（理由见子进程同名实现）
+            () => Math.Max(_settings.FloatingScheduleGlassSampleRateHz, 120.0),
             () => SampleGlassBackdropAv());   // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
                                               // 若采样还要先 Post 回 UI 排队，背景就会明显滞后于窗口位置。
         _ = RefreshGlassBackdropAvAsync();    // 先把采样参数（句柄/尺寸/DPI）填进缓存
