@@ -25,6 +25,12 @@ public static class FloatScheduleScreenCapture
     const int SM_CXVIRTUALSCREEN = 0x4E;
     const int SM_CYVIRTUALSCREEN = 0x4F;
 
+    const int DIB_RGB_COLORS = 0;
+    const uint MONITOR_DEFAULTTONEAREST = 2;
+    const int ENUM_CURRENT_SETTINGS = -1;
+    /// <summary>自动跟随刷新率时的上限：再高的目标帧率单帧抓取+折射已来不及，只会白烧 CPU。</summary>
+    const double MaxAutoFollowHz = 144.0;
+
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
 
@@ -43,6 +49,32 @@ public static class FloatScheduleScreenCapture
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)] public uint[] bmiColors;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor, rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+    }
+
+    // DEVMODEW 的显示分支（共 220 字节）：只用到 dmSize / dmDisplayFrequency，
+    // 但两个字段之间的布局必须逐字节对齐，API 才会接受（union 两条分支都是 16 字节）。
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DEVMODE
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public ushort dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX, dmPositionY;
+        public uint dmDisplayOrientation, dmDisplayFixedOutput;
+        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        public uint dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    }
+
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
     [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint pdwAffinity);
@@ -51,12 +83,14 @@ public static class FloatScheduleScreenCapture
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int w, int h);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
     [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
-    [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint lines, byte[] bits, ref BITMAPINFO bi, uint usage);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsEx(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode, int dwFlags);
 
 
     /// <summary>
@@ -163,23 +197,43 @@ public static class FloatScheduleScreenCapture
 
     /// <summary>
     /// 抓屏幕上任意区域到 dst（BGRA，top-down，stride = w*4，长度需 ≥ w*h*4）。
-    /// 这是 GDI 回退路径（BitBlt）—— 单次固定 24ms 左右，仅在 DXGI 不可用时使用。
+    /// 这是 GDI 路径（BitBlt 到 DIB 段，无 CPU 回读中转）—— 单次固定 24ms 左右（整幅），仅在 DXGI 不可用时使用。
     /// 不做任何捕获亲和性切换（见文件头说明）。
     /// </summary>
-    public static bool TryCaptureScreenRegion(int x, int y, int w, int h, byte[] dst)
+    /// <param name="ringThickness">
+    /// &gt;0 时**只抓离四边 ringThickness 像素以内的外环**（四条互不重叠的薄矩形），中间区域清零。
+    /// 液态玻璃的"中部全透明"设计本来就不读中间像素，抓整幅纯属浪费：
+    /// 300×400 的卡片整幅 12 万像素，外环只占约一半，BitBlt 的传输量随之下降。
+    /// **仅当调用方保证不读取中间像素（transparentCenter）时才可传 &gt;0**，否则中间会是黑色。
+    /// </param>
+    public static bool TryCaptureScreenRegion(int x, int y, int w, int h, byte[] dst, int ringThickness = 0)
     {
         if (w <= 0 || h <= 0 || dst.Length < w * h * 4) return false;
-        return CaptureRegion(x, y, w, h, dst, w, h);
+        return CaptureRegion(x, y, w, h, dst, w, h, ringThickness);
     }
 
-    static bool CaptureRegion(int x, int y, int w, int h, byte[] dst, int strideW, int strideH)
+    /// <summary>
+    /// 液态玻璃折射真正需要的源像素外环厚度（像素）：
+    /// 折射抽样朝**卡片内侧**位移（d 为负），带内像素最多取到离边 band + amount·(1+色散) 的位置，
+    /// 因此源缓冲只要覆盖这条外环即可（公式与 <see cref="RefractForCard"/> 保持一致，改一处必须改两处）。
+    /// </summary>
+    public static int RequiredSourceRingThickness(int cardW, int cardH)
+    {
+        if (cardW < 4 || cardH < 4) return 0;
+        double shortSide = Math.Min(cardW, cardH);
+        double band = Math.Clamp(shortSide * 0.14, 8.0, 20.0);
+        double amount = shortSide * 0.10;
+        // amount 为最大位移量；色散沿同一方向再错开 0.10 倍；+1 取整余量、+2 安全边
+        return (int)Math.Ceiling(band + amount * 1.10 + 1.0) + 2;
+    }
+
+    static bool CaptureRegion(int x, int y, int w, int h, byte[] dst, int strideW, int strideH, int ringThickness = 0)
     {
         IntPtr screen = GetDC(IntPtr.Zero);
         IntPtr mem = CreateCompatibleDC(screen);
-        IntPtr bmp = CreateCompatibleBitmap(screen, strideW, strideH);
-        IntPtr old = SelectObject(mem, bmp);
-        bool ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
 
+        // 【直接 BitBlt 进 DIB 段】旧实现是 CreateCompatibleBitmap + GetDIBits：
+        //   多一次整幅 CPU 回读（w*h*4 字节）与一次额外中转数组，纯噪声。
         var bmi = new BITMAPINFO
         {
             bmiHeader = new BITMAPINFOHEADER
@@ -189,19 +243,85 @@ public static class FloatScheduleScreenCapture
             },
             bmiColors = new uint[4],
         };
-        var tmp = new byte[strideW * strideH * 4];
-        int got = GetDIBits(mem, bmp, 0, (uint)strideH, tmp, ref bmi, 0);
+        IntPtr dib = CreateDIBSection(mem, ref bmi, DIB_RGB_COLORS, out IntPtr bits, IntPtr.Zero, 0);
+        if (dib == IntPtr.Zero || bits == IntPtr.Zero)
+        {
+            if (dib != IntPtr.Zero) DeleteObject(dib);
+            DeleteDC(mem);
+            ReleaseDC(IntPtr.Zero, screen);
+            return false;
+        }
 
+        IntPtr old = SelectObject(mem, dib);
+        const int rop = SRCCOPY | CAPTUREBLT;
+        int ring = ringThickness;
+        int minSide = Math.Min(Math.Min(w, h), Math.Min(strideW, strideH));
+        bool ok;
+        if (ring <= 0 || ring * 2 >= minSide)
+        {
+            ok = BitBlt(mem, 0, 0, w, h, screen, x, y, rop);
+        }
+        else
+        {
+            int t = ring, midH = h - 2 * ring;
+            // 上下两条横贯全宽、左右两条只覆盖中间高度 → 四块互不重叠，可安全串行 Blit 到同一 DIB
+            ok = BitBlt(mem, 0, 0, w, t, screen, x, y, rop);
+            ok &= BitBlt(mem, 0, h - t, w, t, screen, x, y + h - t, rop);
+            if (midH > 0)
+            {
+                ok &= BitBlt(mem, 0, t, t, midH, screen, x, y + t, rop);
+                ok &= BitBlt(mem, w - t, t, t, midH, screen, x + w - t, y + t, rop);
+            }
+        }
         SelectObject(mem, old);
-        DeleteObject(bmp);
+
+        int total = strideW * strideH * 4;
+        if (ok && total <= dst.Length)
+        {
+            if (ring > 0 && ring * 2 < minSide) Array.Clear(dst, 0, total);   // 未抓取的中间区清零，避免残留上一帧/未初始化内存
+            Marshal.Copy(bits, dst, 0, total);
+            // GDI 拷屏不保证 alpha 字节：显式置为不透明（源是桌面像素，RGB 即预乘后的值），
+            // 否则折射结果的 alpha 可能恒为 0，整块玻璃画不出来。
+            for (int i = 3; i < total; i += 4) dst[i] = 255;
+        }
+
+        DeleteObject(dib);
         DeleteDC(mem);
         ReleaseDC(IntPtr.Zero, screen);
+        return ok;
+    }
 
-        if (got <= 0) return false;
-        // 抓到的整块贴回 dst（只取有效区，避免越界；未覆盖到的部分保持原值）
-        for (int row = 0; row < Math.Min(strideH, got); row++)
-            Buffer.BlockCopy(tmp, row * strideW * 4, dst, row * strideW * 4, strideW * 4);
-        return true && ok;
+    /// <summary>
+    /// 取该窗口所在显示器的当前刷新率（Hz）。失败返回 false（调用方按 60 兜底）。
+    /// 【为什么要跟着刷新率采样】背景采样率低于刷新率时，玻璃里的画面是"步进"的 ——
+    ///   用户看到的是"玻璃坏了"，而不是"帧率低"；30Hz 采样在 120Hz 屏上就是每 4 帧才动一次。
+    /// </summary>
+    public static bool TryGetRefreshRate(IntPtr hwnd, out double hz)
+    {
+        hz = 0;
+        IntPtr mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (mon == IntPtr.Zero) return false;
+        var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+        if (!GetMonitorInfo(mon, ref mi)) return false;
+        var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+        if (!EnumDisplaySettingsEx(mi.szDevice, ENUM_CURRENT_SETTINGS, ref dm, 0)) return false;
+        hz = dm.dmDisplayFrequency;   // 0/1 表示"硬件默认"，不可用
+        return hz > 1;
+    }
+
+    /// <summary>
+    /// 液态玻璃的**实际采样率**：以用户设置为下限，自动跟到显示器刷新率（上限 <see cref="MaxAutoFollowHz"/>）。
+    /// 用户把采样率设成 30 只是想"别太吃 CPU"，而不是想看到步进的背景 —— 刷新率跟随的最坏情况
+    /// 也只是回到"每帧采一次"，而那正是我们想要的观感。
+    /// </summary>
+    public static double EffectiveSampleHz(double userHz, IntPtr hwnd, bool dragging)
+    {
+        double hz = double.IsFinite(userHz) && userHz > 0 ? userHz : 60.0;
+        if (TryGetRefreshRate(hwnd, out double refresh))
+            hz = Math.Max(hz, Math.Min(refresh, MaxAutoFollowHz));
+        // 拖动中窗口在快速移动，采样跟不上就是肉眼可见的滞后 → 兜底到 120Hz（用户设得更高则保持更高）
+        if (dragging) hz = Math.Max(hz, 120.0);
+        return Math.Clamp(hz, 1.0, 240.0);
     }
 
     /// <summary>在任意线程上做纯计算：把已抓到的背景缓冲折射成卡片背景（不碰 UI 对象）。</summary>

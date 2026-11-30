@@ -1782,8 +1782,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
         // 【对齐 ClassIsland】CompositionMaterial.Avalonia 的原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
         //   该库只会画 FallbackBrush（纯色）。这里收到通知后重渲染一次 → 自动回退到系统原生背板实现。
+        FloatScheduleCompositionMaterialHost.OnRetry = () =>
+        {
+            try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
+        };
         FloatScheduleCompositionMaterialHost.OnUnavailable = () =>
         {
+            try { _logger.LogWarning("悬浮窗材质：CompositionMaterial.Avalonia 未激活，已回退系统原生背板。原因：{Reason}", FloatScheduleCompositionMaterialHost.LastError); } catch { }
             try { if (_lastModelAv != null) PublishModelAv(_lastModelAv); } catch { }
         };
         // 11.3 合成材质宿主判定不可用（合成器/反射成员缺失）→ 同样重渲染一次，回退系统原生背板。
@@ -3054,7 +3059,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         //   使用原生背板且未开点击穿透时移除分层位；穿透开启时 LAYERED 是硬性前提（见方法头注释），保留。
         bool nativeBackdrop = FloatScheduleMaterialApplier.SupportsSystemBackdrop(ResolveMaterialAv())
             && FloatScheduleNativeBackdrop.SupportsThisSystem
-            && !FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(ResolveMaterialAv());
+            && !(FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(ResolveMaterialAv())
+                 && FloatScheduleMaterialApplier.MaterialAttached);
         bool wantLayered = through || (!_settings.FloatingSchedulePreventCapture && !nativeBackdrop);
         if (wantLayered) ex |= WS_EX_LAYERED_AV;
         else ex &= ~WS_EX_LAYERED_AV;
@@ -5488,13 +5494,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // 高精度节拍器替代 DispatcherTimer：后者 Windows 后端粒度约 15.6ms，240Hz 会被硬卡到 60Hz 上下。
         // 采样仍在 UI 线程发起、抓帧折射仍在后台线程（见 RefreshGlassBackdropAvAsync）。
         _glassTickerAv = new FloatScheduleHighResTicker(
-            () =>
-            {
-                double hz = _settings.FloatingScheduleGlassSampleRateHz;
-                // 【拖动时自动提速】拖动中窗口在快速移动，30Hz（33ms 间隔）会直接变成肉眼可见的滞后；
-                // 这里在拖动期间兜底到 120Hz（用户本就设得更高则保持更高）。
-                return IsGlassVSyncActiveAv() ? Math.Max(hz, 120.0) : hz;
-            },
+            // 【采样率自动跟随显示器刷新率】设置值只当**下限**（理由见 FloatScheduleScreenCapture.EffectiveSampleHz）
+            () => FloatScheduleScreenCapture.EffectiveSampleHz(
+                _settings.FloatingScheduleGlassSampleRateHz, _glassHwndAv, IsGlassVSyncActiveAv()),
             () => SampleGlassBackdropAv());   // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
                                               // 若采样还要先 Post 回 UI 排队，背景就会明显滞后于窗口位置。
         _ = RefreshGlassBackdropAvAsync();    // 先把采样参数（句柄/尺寸/DPI）填进缓存
@@ -5839,7 +5841,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
             //   该库在 Win11 自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入 Windows.UI.Composition 合成笔刷，
             //   因此这里不能再叠 DWM 系统背板 / 窗口级亚克力（会变成两层模糊发灰），窗口保持纯 Transparent。
-            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode))
+            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
+                && FloatScheduleMaterialApplier.MaterialAttached)
             {
                 FloatScheduleNativeBackdrop.Apply(hwnd, 0, dark, 0, 0, 0);   // 清掉上一次可能残留的系统背板
                 if (_lastTransparencyModeAv == 0) return;

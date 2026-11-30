@@ -81,7 +81,12 @@ public static class FloatScheduleMaterialApplier
         card.Padding = new Thickness(0);
         // 非云母/亚克力（或非真实窗口）时卸载 11.3 合成材质视觉，避免材质残留在窗口里。
         if (osBackdrop && material != 1 && material != 2)
+        {
             FloatScheduleWinUi11MaterialHost.Detach();
+            ResetMaterialAttached();
+        }
+        // 云母 / 亚克力每次重绘都重新判定"是否真的挂上"，窗口侧据此决定要不要补 DWM 背板。
+        else if (osBackdrop) ResetMaterialAttached();
         Control inner = content;
         if (contentPadding.Left > 0 || contentPadding.Top > 0 || contentPadding.Right > 0 || contentPadding.Bottom > 0)
             inner = new Border { Padding = contentPadding, Child = content };
@@ -178,10 +183,8 @@ public static class FloatScheduleMaterialApplier
         }
         double it = Math.Clamp(intensity, 0, 1);
         if (!FloatScheduleWinUi11MaterialHost.TryAttach(top, card, material, cr.TopLeft, tint, it))
-        {
-            FloatScheduleWinUi11MaterialHost.MarkUnavailable();
-            return null;
-        }
+            return null;   // 失败由宿主自己重试/判死，这里只回退本次绘制（窗口侧会补 DWM 背板）
+        _winUi11Attached = true;
         // 着色层按 CI 语义由 Avalonia 画在原生模糊背板之上（TintColor × TintOpacity）。
         // Win10 的云母是"双重亚克力"（窗口级亚克力 + 卡片级亚克力），着色更要接近云母的不透明度。
         double tintOpacity = material == 1
@@ -210,7 +213,23 @@ public static class FloatScheduleMaterialApplier
         var ctrl = FloatScheduleCompositionMaterialHost.TryCreate(material, cr, tint, tintOpacity, it);
         if (ctrl == null) return null;
         if (!FloatScheduleCompositionMaterialHost.SetChild(ctrl, content)) return null;
+        _libraryAttached = true;
         return ctrl;
+    }
+
+    // 最近一次 Apply 里"材质是否真的挂上了窗口"（窗口侧据此决定要不要退回系统 DWM 背板，
+    // 避免"没材质又没背板"的全透明窗口）。
+    static bool _winUi11Attached;
+    static bool _libraryAttached;
+
+    /// <summary>当前窗口背景是否由合成材质接管（云母 / 亚克力确实挂上了）。</summary>
+    public static bool MaterialAttached => _winUi11Attached || _libraryAttached;
+
+    /// <summary>材质卸载 / 切换时清零（避免窗口侧继续跳过 DWM 背板）。</summary>
+    public static void ResetMaterialAttached()
+    {
+        _winUi11Attached = false;
+        _libraryAttached = false;
     }
 
     /// <summary>

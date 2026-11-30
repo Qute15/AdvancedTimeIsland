@@ -52,6 +52,8 @@ public static class FloatScheduleWinUi11MaterialHost
 
     static TopLevel? _pendingTopLevel;
     static EventHandler? _pendingHandler;
+    static int _attachFailures;
+    static int _staleRecoveries;
 
     /// <summary>
     /// 窗口首帧之前合成器还没创建：挂到 <see cref="Layoutable.LayoutUpdated"/> 上，就绪后立刻回调
@@ -118,11 +120,37 @@ public static class FloatScheduleWinUi11MaterialHost
                 return true;
             Detach();   // 窗口变更 / 材质变化（云母 ↔ 亚克力）→ 重建
             var s = Session.TryCreate(topLevel, card, material, cornerRadius, tint, intensity);
-            if (s == null) return false;
+            if (s == null)
+            {
+                // 单次失败可能只是时序问题（合成器刚重建 / 句柄刚变）：先重试几次，避免一次失败就永久回退 DWM。
+                _attachFailures++;
+                if (_attachFailures < 3) RequestRetrySoon();
+                else MarkUnavailable();
+                return false;
+            }
             _session = s;
+            _attachFailures = 0;
+            _staleRecoveries = 0;
             return true;
         }
-        catch (Exception ex) { LastError = "TryAttach: " + ex.Message; Detach(); return false; }
+        catch (Exception ex)
+        {
+            LastError = "TryAttach: " + ex.Message;
+            Detach();
+            _attachFailures++;
+            if (_attachFailures < 3) RequestRetrySoon();
+            else MarkUnavailable();
+            return false;
+        }
+    }
+
+    static void RequestRetrySoon()
+    {
+        // 下一帧再试一次（避免在布局回调里同步重入渲染）
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            try { OnRetry?.Invoke(); } catch { }
+        }, Avalonia.Threading.DispatcherPriority.Background);
     }
 
     /// <summary>卸载材质（切换材质 / 窗口关闭 / 回退到系统背板时调用）。</summary>
@@ -132,6 +160,30 @@ public static class FloatScheduleWinUi11MaterialHost
         var s = _session;
         _session = null;
         try { s?.Dispose(); } catch { }
+    }
+
+    /// <summary>
+    /// 当前是否真的挂着材质（窗口背景由合成视觉绘制）。窗口侧据此决定要不要退回 DWM 系统背板：
+    /// 只有"确实挂上了"才敢跳过系统背板，否则会变成既没材质、也没背板的全透明窗口。
+    /// </summary>
+    public static bool IsAttached(TopLevel topLevel) =>
+        _session != null && !_session.Stale && _session.IsFor(topLevel);
+
+    /// <summary>
+    /// 会话发现挂载点已失效（窗口重建了 WinUiCompositedWindow / 根视觉换了实例）：
+    /// 立刻卸载旧会话并触发一次重渲染，由调用方重新挂载——否则背景会永久变全透明且不会回退。
+    /// </summary>
+    static void NotifyStale()
+    {
+        Detach();
+        _staleRecoveries++;
+        if (_staleRecoveries <= 5)
+        {
+            try { OnRetry?.Invoke(); } catch { }
+            return;
+        }
+        // 反复失效（窗口在不停重建）→ 放弃合成材质，回退系统背板，避免一直闪烁 / 全透明
+        MarkUnavailable();
     }
 
     static bool Probe()
@@ -219,11 +271,15 @@ public static class FloatScheduleWinUi11MaterialHost
         readonly bool _ownsHostBackdrop;
         readonly bool _ownsAccentUnderlay;
         readonly int _material;
+        readonly object _surface;
+        readonly object _window;
+        bool _stale;
         PixelRect _lastRect = new(-1, -1, 0, 0);
 
         Session(TopLevel topLevel, Control card, int material, object syncRoot, object rootChildren,
             object hostContainer, object hostVisual, object blurVisual, object? baseBrush,
-            object? clip, object? geometry, object? roundedGeometry, IntPtr hwnd, bool ownsHostBackdrop, bool ownsAccentUnderlay)
+            object? clip, object? geometry, object? roundedGeometry, IntPtr hwnd, bool ownsHostBackdrop, bool ownsAccentUnderlay,
+            object surface, object window)
         {
             _topLevel = topLevel;
             _card = card;
@@ -240,13 +296,19 @@ public static class FloatScheduleWinUi11MaterialHost
             _hwnd = hwnd;
             _ownsHostBackdrop = ownsHostBackdrop;
             _ownsAccentUnderlay = ownsAccentUnderlay;
+            _surface = surface;
+            _window = window;
             _topLevel.LayoutUpdated += OnLayoutUpdated;
             UpdateRect();
         }
 
         public int Material => _material;
 
+        public bool Stale => _stale;
+
         public bool IsFor(TopLevel topLevel, Control card) => ReferenceEquals(_topLevel, topLevel) && ReferenceEquals(_card, card);
+
+        public bool IsFor(TopLevel topLevel) => ReferenceEquals(_topLevel, topLevel);
 
         public static bool IsReady(TopLevel topLevel)
         {
@@ -345,7 +407,8 @@ public static class FloatScheduleWinUi11MaterialHost
                 }
 
                 var session = new Session(topLevel, card, material, syncRoot, rootChildren,
-                    container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop, ownsAccentUnderlay);
+                    container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop, ownsAccentUnderlay,
+                    surface, window);
 
                 lock (syncRoot)
                 {
@@ -362,7 +425,40 @@ public static class FloatScheduleWinUi11MaterialHost
             }
         }
 
-        void OnLayoutUpdated(object? sender, EventArgs e) => UpdateRect();
+        void OnLayoutUpdated(object? sender, EventArgs e)
+        {
+            if (_stale) return;
+            if (IsStale())
+            {
+                // 窗口重建了合成窗口 / 根视觉换了实例：材质视觉已不在当前根视觉里，
+                // 继续 UpdateRect 也没用（背景会永久全透明），立刻卸载并请求重挂载。
+                _stale = true;
+                NotifyStale();
+                return;
+            }
+            UpdateRect();
+        }
+
+        /// <summary>挂载点是否已失效（合成表面 / 合成窗口 / 根视觉的 Children 换了实例）。</summary>
+        bool IsStale()
+        {
+            try
+            {
+                var platform = _topLevel.PlatformImpl;
+                if (platform == null) return true;
+                var surface = Field(platform, "_glSurface");
+                if (surface == null || !ReferenceEquals(surface, _surface)) return true;
+                var window = Field(surface, "_window");
+                if (window == null || !ReferenceEquals(window, _window)) return true;
+                var target = Field(window, "_target");
+                var root = Property(target, tTarget!, "Root");
+                if (root == null) return true;
+                var container = QI(root, tContainerVisual!);
+                var children = Property(container, tContainerVisual!, "Children");
+                return children == null || !ReferenceEquals(children, _rootChildren);
+            }
+            catch { return true; }
+        }
 
         /// <summary>按卡片在当前窗口内的矩形更新材质容器的偏移 / 尺寸 / 裁剪几何。</summary>
         void UpdateRect()

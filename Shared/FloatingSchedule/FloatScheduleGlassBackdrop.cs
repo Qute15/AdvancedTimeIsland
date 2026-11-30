@@ -207,15 +207,19 @@ public sealed class FloatScheduleGlassBackdrop
                 }
 
                 bool capOk;
+                // 【只抓边缘折射带】中部本来就是全透明（transparentCenter），抓整幅纯属浪费：
+                //   折射抽样朝卡片内侧位移，源像素最多取到离边 band + amount·1.1 处，
+                //   外环之外的像素一个都不会被读到 —— 于是只抓这条外环，BitBlt 传输量约减半。
+                int ring = FloatScheduleScreenCapture.RequiredSourceRingThickness(w, h);
                 lock (_captureLock)
-                    capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!);
-                if (!capOk) { LastRejectReason = "BitBlt / GetDIBits 抓帧失败"; return false; }
+                    capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!, ring);
+                if (!capOk) { LastRejectReason = "BitBlt 抓帧失败"; return false; }
 
                 // 【纯黑防御 + 排除失效自愈】自身被排除出捕获时，DWM 有时会把窗口区域返回为纯黑：
                 //   窗口隐藏-显示后、或截图工具重配捕获会话后，此前设置的捕获亲和性在 DWM 侧会失效/错配，
                 //   于是一路抓到纯黑 → 每帧都被丢弃 → 玻璃整块丢折射且永不恢复。
                 //   这里主动归还一次排除，下一帧的 EnsureCaptureExclusion 会重新设置，绝大多数情况下即可恢复抓帧。
-                if (IsNearlyAllBlack(_src!, w, h))
+                if (IsNearlyAllBlack(_src!, w, h, ring))
                 {
                     LastRejectReason = "抓到纯黑帧（捕获排除可能失效）";
                     // 连续黑帧达到阈值才归还捕获排除（重新设置排除后的头一两帧本来就可能是黑的，
@@ -244,14 +248,21 @@ public sealed class FloatScheduleGlassBackdrop
     }
 
     // 判断抓到的帧是否几乎全黑（自身被排除出捕获时，屏幕采集会把窗口区域返回为纯黑）。
-    static bool IsNearlyAllBlack(byte[] bgra, int w, int h)
+    // 【只看真正抓到的外环】只抓边环时中间区是清零的，若把中间也纳入采样，黑帧判定会被"自己填的 0"骗到。
+    static bool IsNearlyAllBlack(byte[] bgra, int w, int h, int ringThickness)
     {
         if (bgra == null || w <= 0 || h <= 0) return false;
         int count = w * h;
         int step = Math.Max(1, count / 4096);   // 最多采样约 4096 个点
+        int skip = ringThickness > 0 && ringThickness * 2 < Math.Min(w, h) ? ringThickness : 0;
         int total = 0, black = 0;
         for (int i = 0; i < count; i += step)
         {
+            if (skip > 0)
+            {
+                int x = i % w, y = i / w;
+                if (x >= skip && x < w - skip && y >= skip && y < h - skip) continue;   // 中间未抓取
+            }
             int o = i * 4;
             total++;
             if (bgra[o] < 8 && bgra[o + 1] < 8 && bgra[o + 2] < 8) black++;

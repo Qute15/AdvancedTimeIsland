@@ -106,6 +106,10 @@ internal sealed class FloatScheduleChildWindow : Window
 
         // 【对齐 ClassIsland】CompositionMaterial.Avalonia 原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
         //   该库只会画 FallbackBrush（纯色）。这里收到通知后重渲染一次 → 自动回退系统原生背板实现。
+        FloatScheduleCompositionMaterialHost.OnRetry = () =>
+        {
+            try { if (_lastModel != null) RenderModel(_lastModel); } catch { }
+        };
         FloatScheduleCompositionMaterialHost.OnUnavailable = () =>
         {
             try { if (_lastModel != null) RenderModel(_lastModel); } catch { }
@@ -286,13 +290,9 @@ internal sealed class FloatScheduleChildWindow : Window
         if (_glassTicker != null) return;
         // 高精度节拍器替代 DispatcherTimer：后者 Windows 后端粒度约 15.6ms，240Hz 会被硬卡到 60Hz 上下。
         _glassTicker = new FloatScheduleHighResTicker(
-            () =>
-            {
-                double hz = _snap.GlassSampleRateHz;
-                // 【拖动时自动提速】拖动中窗口快速移动，30Hz（33ms 间隔）就是肉眼可见的滞后；
-                // 拖动期间兜底到 120Hz（用户设得更高则保持更高）。
-                return _dragActive ? Math.Max(hz, 120.0) : hz;
-            },
+            // 【采样率自动跟随显示器刷新率】设置值只当**下限**：30Hz 在 120Hz 屏上就是"每 4 帧才动一次"，
+            //   观感上像玻璃坏了。抓帧改成只抓边缘带之后单帧成本大幅下降，跟到刷新率不会更吃 CPU。
+            () => FloatScheduleScreenCapture.EffectiveSampleHz(_snap.GlassSampleRateHz, _glassHwnd, _dragActive),
             () => SampleGlassBackdrop());    // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
                                              // 若采样还要先 Post 回 UI 排队，背景就会明显滞后于窗口位置
         _ = RefreshGlassBackdropAsync();     // 先把采样参数（句柄/尺寸/DPI）填进缓存
@@ -944,7 +944,8 @@ internal sealed class FloatScheduleChildWindow : Window
             var hwnd = Hwnd;
             // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
             //   该库自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入合成笔刷，不能再叠 DWM 系统背板 / 窗口级亚克力。
-            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode))
+            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
+                && FloatScheduleMaterialApplier.MaterialAttached)
             {
                 FloatScheduleNativeBackdrop.Apply(hwnd, 0, _snap.DarkTheme, 0, 0, 0);   // 清掉上一次残留的系统背板
                 TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
@@ -1359,7 +1360,8 @@ internal sealed class FloatScheduleChildWindow : Window
             int target = FloatScheduleNative.ComputeDesiredExStyle(current, _snap.ClickThrough, _snap.PreventCapture, _snap.Layer,
                 FloatScheduleMaterialApplier.SupportsSystemBackdrop(_snap.Material)
                 && FloatScheduleNativeBackdrop.SupportsThisSystem
-                && !FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(_snap.Material));
+                && !(FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(_snap.Material)
+                     && FloatScheduleMaterialApplier.MaterialAttached));
             FloatScheduleNative.ApplyExStyles(hwnd, target);
         }
         catch { }
