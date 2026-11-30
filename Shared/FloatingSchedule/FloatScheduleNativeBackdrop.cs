@@ -106,7 +106,10 @@ public static class FloatScheduleNativeBackdrop
     {
         if (hwnd == IntPtr.Zero || !OperatingSystem.IsWindows()) return ResultNone;
         if (DwmBackdropSupported) return ApplyDwm(hwnd, material, dark, cornerRadius);
-        if (AccentAcrylicSupported) return ApplyAccent(hwnd, material, tintArgb, intensity);
+        // Issue #14：Win10 上不再调用 SetWindowCompositionAttribute 申请窗口级亚克力。
+        // ACCENT_ENABLE_ACRYLICBLURBEHIND 会让 DWM 把无重定向位图透明窗所在桌面区域
+        // 当成材质背板画布，壁纸因此整块消失（2.0.7.0 的"双层亚克力"仍会复现）。
+        // 此处直接放弃系统背板，让调用方回退到抓屏自绘近似；Win11 路径不受影响。
         return ResultNone;
     }
 

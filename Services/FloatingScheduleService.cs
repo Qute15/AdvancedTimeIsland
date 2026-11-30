@@ -1820,7 +1820,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void ResumeGlassSamplingAv()
     {
         _glassSampleAllowedAv = true;
-        if (ResolveMaterialAv() != 3 || _window?.IsVisible != true) return;
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv()) || _window?.IsVisible != true) return;
         // 【作废旧帧】隐藏期间卡片尺寸/位置可能都变过，恢复显示前那一帧折射内容不再可信
         //   （典型表现：内容放大、错位、带黑块）。先作废并立刻换回近似玻璃层，
         //   等第一帧新采样提交后由"内容有/无翻转"机制自动重套成满血液态玻璃。
@@ -2484,7 +2484,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             if (!_jellySizingAv && _window.SizeToContent != _preDragAvSizeMode) _window.SizeToContent = _preDragAvSizeMode;
             try { ApplyWindowLayer(); } catch (Exception ex) { _logger.LogDebug(ex, "拖拽结束 ApplyWindowLayer 出错，忽略。"); }
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
-            if (ResolveMaterialAv() == 3 && _window.IsVisible) _ = RefreshGlassBackdropAvAsync();
+            if (FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv()) && _window.IsVisible)
+                _ = RefreshGlassBackdropAvAsync();
             // 形变中窗口位置带中心补偿偏移 → 落库"基准锚点"（回弹收敛后窗口就停在该位置）
             var finalPos = _jellySizingAv ? _jellyAnchorPxAv : _window.Position;
             // 拖动结束：把"过渡动画基准位"同步成用户实际放置位，
@@ -5311,7 +5312,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void PublishModelAv(FloatScheduleRenderModel model)
     {
         // 离开液态玻璃（方案2 采样）→ 归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
-        if (ResolveMaterialAv() != 3) _glassAv.ReleaseCaptureExclusion();
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv())) _glassAv.ReleaseCaptureExclusion();
         // 独立进程模式优先：进程内窗口对象可能仍存活（Connected 后只 Hide 未销毁），不能再走进程内渲染。
         // 仅在 IndependentRequested（含子进程尚未连上的启动阶段）时缓存模型，连上后由 Init 补发；
         // 子进程失败回退进程内时 IndependentRequested 为 false，仍走下方进程内渲染。
@@ -5328,7 +5329,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             FloatScheduleRenderer.ApplyCardStyle(_containerBorder, model);
             var (root, refs) = FloatScheduleRenderer.Build(model);
             int matAv = ResolveMaterialAv();
-            if (matAv == 3) StartGlassTimerAv();   // 液态玻璃：确保背景采样定时器在跑（低频 2fps）
+            // 液态玻璃 + Win10 云母/亚克力近似：确保抓屏采样定时器在跑（非液态玻璃限 4Hz）
+            if (FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(matAv)) StartGlassTimerAv();
             // 高级外观：按材质装配卡片背景层（云母/亚克力/液态玻璃/古卷/自定义图片；实验材质未开实验性功能时回退半透明）
             FloatScheduleMaterialApplier.Apply(
                 _containerBorder,
@@ -5339,7 +5341,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _settings.FloatingScheduleCustomBackgroundPath,
                 root,
                 // 云母/亚克力都走系统合成背板；无云母的系统（Win10）上云母复用系统亚克力（见 FloatScheduleMaterialApplier）
-                osBackdrop: FloatScheduleMaterialApplier.SupportsSystemBackdrop(matAv),
+                // Win11 云母/亚克力走系统背板；Win10 一律抓屏自绘，避免系统背板盖掉桌面（Issue #14）
+                osBackdrop: global::AdvancedTimeIsland.Shared.FloatingSchedule.FloatingScheduleMaterialCompat.UseSystemBackdrop(matAv),
                 // 内容内边距内移（材质层需铺满整卡，避免非半透明材质出现空心边框）
                 contentPadding: new Thickness(_settings.FloatingScheduleMarginLeft, _settings.FloatingScheduleMarginTop, _settings.FloatingScheduleMarginRight, _settings.FloatingScheduleMarginBottom),
                 backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3);
@@ -5485,7 +5488,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 double hz = _settings.FloatingScheduleGlassSampleRateHz;
                 // 【拖动时自动提速】拖动中窗口在快速移动，30Hz（33ms 间隔）会直接变成肉眼可见的滞后；
                 // 这里在拖动期间兜底到 120Hz（用户本就设得更高则保持更高）。
-                return IsGlassVSyncActiveAv() ? Math.Max(hz, 120.0) : hz;
+                if (IsGlassVSyncActiveAv()) hz = Math.Max(hz, 120.0);
+                // Issue #14：Win10 云母/亚克力近似只跟随壁纸与窗口位置变化，4Hz 足够，
+                // 不按液态玻璃的高频抓屏跑（省 CPU，也减少捕获亲和性被反复改写）。
+                if (ResolveMaterialAv() != 3) hz = Math.Min(hz, 4.0);
+                return hz;
             },
             () => SampleGlassBackdropAv());   // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
                                               // 若采样还要先 Post 回 UI 排队，背景就会明显滞后于窗口位置。
@@ -5630,14 +5637,18 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try { p?.Stop(); } catch { }
     }
 
-    // 卡片背景层：每次 Apply 返回新的 Border（底层位图/画笔由 _glassAv 复用），无内容时 null 走近似边缘光
+    // 卡片背景层：每次 Apply 返回新的 Border（底层位图/画笔由 _glassAv 复用），无内容时 null 走近似边缘光。
+    // Win10 云母/亚克力近似与液态玻璃共用这条抓屏背景层，模糊/着色由材质层决定。
     Border? GlassBackdropLayerAv()
-        => ResolveMaterialAv() == 3 ? _glassAv.TakeLayer(_settings.FloatingScheduleCornerRadius) : null;
+        => FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv())
+            ? _glassAv.TakeLayer(_settings.FloatingScheduleCornerRadius)
+            : null;
 
     Task RefreshGlassBackdropAvAsync()
     {
         if (_window == null || _containerBorder == null) return Task.CompletedTask;
-        if (ResolveMaterialAv() != 3 || !_window.IsVisible) return Task.CompletedTask;
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv()) || !_window.IsVisible)
+            return Task.CompletedTask;
         if (!_glassSampleAllowedAv) return Task.CompletedTask;   // 隐藏 / 过渡动画中：不采样
         IntPtr hwnd;
         try { hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero; } catch { return Task.CompletedTask; }
@@ -5671,6 +5682,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void SampleGlassBackdropAv()
     {
         if (!_glassSampleAllowedAv) return;                                  // 隐藏 / 过渡动画中：不采样
+        if (!FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(ResolveMaterialAv())) return;  // 非抓屏材质：不采样
         if (Interlocked.Exchange(ref _glassWorkerBusyAv, 1) == 1)
         {
             // 【看门狗】BitBlt / SetWindowDisplayAffinity 在窗口隐藏-显示、远程会话重配捕获时可能长时间不返回，
@@ -5711,7 +5723,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
             return;
         }
         _glassAv.PreventCapture = _glassPreventCaptureAv;
-        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv))
+        bool captured = ResolveMaterialAv() == 3
+            ? _glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv)
+            : _glassAv.CaptureRaw(hwnd, w, h);   // Win10 云母/亚克力：原始桌面 + 材质层模糊
+        if (!captured)
         {
             // 【必须自愈】抓帧会被拒（采样尺寸与窗口矩形不一致 / 抓帧区域越界 / 黑帧）——
             //   旧实现只在 Commit 里才发现"缓存尺寸 ≠ 实际尺寸"并顺手刷新参数；现在抓帧阶段就拒帧，
@@ -5812,7 +5827,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             var theme = dark ? ThemeVariant.Dark : ThemeVariant.Light;
             if (_window.RequestedThemeVariant != theme) _window.RequestedThemeVariant = theme;
             int m = ResolveMaterialAv();
-            // 系统材质背板（云母 / 亚克力）：云母在无云母的系统上由 ResolveOsMaterial 降级为亚克力。
+            // 系统材质背板：仅 Win11 允许；Win10 由能力分流关闭（Issue #14），走抓屏自绘近似。
             bool sysBackdrop = FloatScheduleMaterialApplier.SupportsSystemBackdrop(m);
             // 合成背板几何使用物理像素：按窗口缩放把 DIP 圆角换算后写入（须早于首帧渲染读取）。
             if (sysBackdrop)
@@ -5823,8 +5838,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
             if (sysBackdrop && _windowBackdropCornerRadiusAv >= 0 &&
                 Math.Abs(_windowBackdropCornerRadiusAv - Math.Clamp(_settings.FloatingScheduleCornerRadius, 0, 10)) > 0.01)
                 ScheduleBackdropCornerRebuildAv();
-            // 1=云母 2=亚克力 0=纯透明；Win10 无云母 → 云母解析为 2（系统亚克力）
-            int mode = FloatScheduleMaterialApplier.ResolveOsMaterial(m);
+            // 1=云母 2=亚克力 0=纯透明；Win10 不允许系统背板（Issue #14）→ 一律 0，
+            // 窗口只请求普通透明，材质改由抓屏层自绘近似。
+            int mode = sysBackdrop ? FloatScheduleMaterialApplier.ResolveOsMaterial(m) : 0;
             // 扩展样式随材质联动：DWM 系统背板要求移除 WS_EX_LAYERED（分层窗口不绘制系统背板）。
             ApplyExStylesAv();
             var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;

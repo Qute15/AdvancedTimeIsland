@@ -292,8 +292,11 @@ public static class FloatScheduleWinUi11MaterialHost
                 // Win10 的"云母"：系统既没有壁纸笔刷也没有云母背板 → 双重亚克力。
                 //   第一层 = 窗口级亚克力（AccentPolicy，桌面模糊 + 主题着色）；
                 //   第二层 = 卡片级合成亚克力（本宿主，见上方的 blur 视觉）。
+                // Issue #14：Win10 不再叠加窗口级亚克力（会盖掉桌面壁纸），只有 Win11 系统背板可用时
+                // 才允许该宿主申请底层材质；Win10 的云母由抓屏自绘近似承接。
                 if (hwnd != IntPtr.Zero && material == 1 && !FloatScheduleNativeBackdrop.DwmBackdropSupported
-                    && FloatScheduleNativeBackdrop.AccentAcrylicSupported)
+                    && FloatScheduleNativeBackdrop.AccentAcrylicSupported
+                    && FloatingScheduleMaterialCompat.UseSystemBackdrop(material))
                 {
                     uint argb = ((uint)255 << 24) | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
                     bool dark = (tint.R * 0.299 + tint.G * 0.587 + tint.B * 0.114) / 255.0 < 0.5;

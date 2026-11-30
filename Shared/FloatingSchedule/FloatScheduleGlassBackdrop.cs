@@ -163,6 +163,16 @@ public sealed class FloatScheduleGlassBackdrop
     /// 采样期间持续把悬浮窗排除出捕获，停止采样 400ms 后自动恢复。
     /// </summary>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx)
+        => CaptureAndProcess(hwnd, w, h, cornerPx, refract: true);
+
+    /// <summary>
+    /// 【Win10 云母/亚克力近似（Issue #14）】只抓卡片背后的原始桌面像素，不做折射；
+    /// 模糊与着色由卡片材质层完成。抓帧复用与折射完全相同的后端与捕获排除逻辑，避免自拍黑块。
+    /// </summary>
+    public bool CaptureRaw(IntPtr hwnd, int w, int h)
+        => CaptureAndProcess(hwnd, w, h, 0, refract: false);
+
+    bool CaptureAndProcess(IntPtr hwnd, int w, int h, double cornerPx, bool refract)
     {
         // 【以窗口矩形的真实尺寸为准】缓存尺寸可能滞后于 SizeToContent 的尺寸变化（隐藏期间内容变了）。
         //   这里绝不"尺寸不一致就拒帧"——那样会形成永久死循环（拒帧 → 不提交 → 采样参数永不更新 →
@@ -237,7 +247,10 @@ public sealed class FloatScheduleGlassBackdrop
                 // cf78b44：pad=0、卡片铺满整幅；keepOutsidePixels=true 让圆角外的像素保持抓到的桌面
                 // （圆角裁剪由承载 Border 的 CornerRadius 负责）。
                 // transparentCenter=true：鸿蒙风格 —— 只有贴边一带折射，中部全透明，直接露出真实桌面。
-                FloatScheduleScreenCapture.RefractForCard(_src!, _dst!, w, h, cornerPx, 0, 0, w, h, true, transparentCenter: true);
+                if (refract)
+                    FloatScheduleScreenCapture.RefractForCard(_src!, _dst!, w, h, cornerPx, 0, 0, w, h, true, transparentCenter: true);
+                else
+                    Buffer.BlockCopy(_src!, 0, _dst!, 0, w * h * 4);   // Win10 近似材质：保留原图，模糊交给材质层
                 _dirty = true;
                 return true;
         }

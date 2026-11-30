@@ -42,7 +42,7 @@ public static class FloatScheduleMaterialApplier
         material == 1 && !MicaSupported ? 2 : material;
 
     /// <summary>该材质是否需要系统合成背板（云母 / 亚克力；云母在 Win10 由亚克力回退承接）。</summary>
-    public static bool SupportsSystemBackdrop(int material) => material == 1 || material == 2;
+    public static bool SupportsSystemBackdrop(int material) => FloatingScheduleMaterialCompat.UseSystemBackdrop(material);
 
     /// <summary>
     /// 背景透卡模糊半径（px）——各材质的核心物理差异之一，供编辑器预览按其模糊自绘背景：
@@ -80,7 +80,10 @@ public static class FloatScheduleMaterialApplier
         // 做法：card.Padding 归零；内容内边距改由内层容器承载。
         card.Padding = new Thickness(0);
         // 非云母/亚克力（或非真实窗口）时卸载 11.3 合成材质视觉，避免材质残留在窗口里。
-        if (osBackdrop && material != 1 && material != 2)
+        // Issue #14：Win10 云母/亚克力改走抓屏自绘，也必须卸载合成材质视觉，
+        // 否则上一次系统材质仍会留在窗口里继续盖住壁纸。
+        if ((osBackdrop && material != 1 && material != 2)
+            || (!osBackdrop && FloatingScheduleMaterialCompat.NeedsCapturedBackdrop(material)))
             FloatScheduleWinUi11MaterialHost.Detach();
         Control inner = content;
         if (contentPadding.Left > 0 || contentPadding.Top > 0 || contentPadding.Right > 0 || contentPadding.Bottom > 0)
@@ -220,7 +223,8 @@ public static class FloatScheduleMaterialApplier
     /// 这两种情况窗口都必须保持纯 Transparent，且不能再应用 DWM 系统背板 / 窗口级亚克力。
     /// </summary>
     public static bool PrefersNativeCompositionMaterial(int material) =>
-        PrefersCompositionMaterial(material) || FloatScheduleWinUi11MaterialHost.CanUse(material);
+        FloatingScheduleMaterialCompat.UseSystemBackdrop(material) &&
+        (PrefersCompositionMaterial(material) || FloatScheduleWinUi11MaterialHost.CanUse(material));
 
     // ===== 编辑器预览：自绘路径（背景透卡由调用方提供，承载被模糊的示例背景）=====
     // 1 云母（预览）：编辑器为不透明窗口，采不到系统云母背板 → 用示例壁纸（轻模糊）近似"壁纸底"，
