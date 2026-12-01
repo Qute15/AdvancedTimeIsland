@@ -119,7 +119,7 @@ public static class FloatScheduleWinUi11MaterialHost
             if (_session != null && _session.IsFor(topLevel) && _session.Material == material)
             {
                 // 只是内容重建（新卡片实例）：复用现有材质视觉，只换矩形跟随目标，避免周期性闪烁。
-                _session.Rebind(card);
+                _session.Rebind(card, cornerRadius, tint, intensity);
                 _attachFailures = 0;
                 return true;
             }
@@ -292,7 +292,7 @@ public static class FloatScheduleWinUi11MaterialHost
         uint _lastAccentArgb;
         double _lastAccentIntensity = -1;
 
-        Session(TopLevel topLevel, Control card, int material, object syncRoot, object rootChildren,
+        Session(TopLevel topLevel, Control card, int material, double cornerRadius, object syncRoot, object rootChildren,
             object hostContainer, object hostVisual, object blurVisual, object? baseBrush,
             object? clip, object? geometry, object? roundedGeometry, IntPtr hwnd, bool ownsHostBackdrop, bool ownsAccentUnderlay,
             object surface, object window)
@@ -300,6 +300,7 @@ public static class FloatScheduleWinUi11MaterialHost
             _topLevel = topLevel;
             _card = card;
             _material = material;
+            _cornerRadius = cornerRadius;
             _syncRoot = syncRoot;
             _rootChildren = rootChildren;
             _hostContainer = hostContainer;
@@ -453,7 +454,7 @@ public static class FloatScheduleWinUi11MaterialHost
                         FloatScheduleNativeBackdrop.Apply(hwnd, 1, dark, argb, intensity, 0) != FloatScheduleNativeBackdrop.ResultNone;
                 }
 
-                var session = new Session(topLevel, card, material, syncRoot, rootChildren,
+                var session = new Session(topLevel, card, material, cornerRadius, syncRoot, rootChildren,
                     container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop, ownsAccentUnderlay,
                     surface, window);
 
