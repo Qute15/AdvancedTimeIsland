@@ -86,7 +86,11 @@ public static class FloatScheduleMaterialApplier
             ResetMaterialAttached();
         }
         // 云母 / 亚克力每次重绘都重新判定"是否真的挂上"，窗口侧据此决定要不要补 DWM 背板。
-        else if (osBackdrop) ResetMaterialAttached();
+        else if (osBackdrop)
+        {
+            ResetMaterialAttached();
+            if (_startupRenders < int.MaxValue) _startupRenders++;
+        }
         Control inner = content;
         if (contentPadding.Left > 0 || contentPadding.Top > 0 || contentPadding.Right > 0 || contentPadding.Bottom > 0)
             inner = new Border { Padding = contentPadding, Child = content };
@@ -224,6 +228,15 @@ public static class FloatScheduleMaterialApplier
 
     /// <summary>当前窗口背景是否由合成材质接管（云母 / 亚克力确实挂上了）。</summary>
     public static bool MaterialAttached => _winUi11Attached || _libraryAttached;
+
+    static int _startupRenders;
+
+    /// <summary>
+    /// 启动早期的"材质待挂载"窗口期（约前 60 次重绘）：合成器要到窗口首帧之后才创建，此时材质还没挂上，
+    /// 但也不该马上退回 DWM 背板（否则表现为"一启动就是系统 DWM"）。窗口侧据此在窗口期内保持纯 Transparent，
+    /// 把"退回系统背板"延后到窗口期结束仍没挂上材质时才做。
+    /// </summary>
+    public static bool StartupMaterialPending => _startupRenders < 60;
 
     /// <summary>材质卸载 / 切换时清零（避免窗口侧继续跳过 DWM 背板）。</summary>
     public static void ResetMaterialAttached()

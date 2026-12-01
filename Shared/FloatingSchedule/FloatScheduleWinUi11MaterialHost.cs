@@ -116,15 +116,21 @@ public static class FloatScheduleWinUi11MaterialHost
         if (!CanUse(material)) return false;
         try
         {
-            if (_session != null && _session.IsFor(topLevel, card) && _session.Material == material)
+            if (_session != null && _session.IsFor(topLevel) && _session.Material == material)
+            {
+                // 只是内容重建（新卡片实例）：复用现有材质视觉，只换矩形跟随目标，避免周期性闪烁。
+                _session.Rebind(card);
+                _attachFailures = 0;
                 return true;
+            }
             Detach();   // 窗口变更 / 材质变化（云母 ↔ 亚克力）→ 重建
             var s = Session.TryCreate(topLevel, card, material, cornerRadius, tint, intensity);
             if (s == null)
             {
-                // 单次失败可能只是时序问题（合成器刚重建 / 句柄刚变）：先重试几次，避免一次失败就永久回退 DWM。
+                // 正常情况下第一次就该成功：仅在"合成器刚重建"这类单帧时序问题上补一次（下一帧），
+                //   连续 3 次仍失败说明是确定性原因（反射成员/ABI 不匹配），直接回退系统背板并记录原因。
                 _attachFailures++;
-                if (_attachFailures < 3) RequestRetrySoon();
+                if (_attachFailures < 3) RequestRetryNextFrame();
                 else MarkUnavailable();
                 return false;
             }
@@ -138,20 +144,27 @@ public static class FloatScheduleWinUi11MaterialHost
             LastError = "TryAttach: " + ex.Message;
             Detach();
             _attachFailures++;
-            if (_attachFailures < 3) RequestRetrySoon();
+            if (_attachFailures < 3) RequestRetryNextFrame();
             else MarkUnavailable();
             return false;
         }
     }
 
-    static void RequestRetrySoon()
+    static bool _retryScheduled;
+
+    /// <summary>下一帧再试一次（只补一帧的时序差，不做轮询）。</summary>
+    static void RequestRetryNextFrame()
     {
-        // 下一帧再试一次（避免在布局回调里同步重入渲染）
-        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        if (_retryScheduled) return;
+        _retryScheduled = true;
+        Avalonia.Threading.DispatcherTimer.RunOnce(() =>
         {
+            _retryScheduled = false;
             try { OnRetry?.Invoke(); } catch { }
-        }, Avalonia.Threading.DispatcherPriority.Background);
+        }, TimeSpan.FromMilliseconds(16), Avalonia.Threading.DispatcherPriority.Render);
     }
+
+    static void RequestRetrySoon() => RequestRetryNextFrame();
 
     /// <summary>卸载材质（切换材质 / 窗口关闭 / 回退到系统背板时调用）。</summary>
     public static void Detach()
@@ -179,7 +192,7 @@ public static class FloatScheduleWinUi11MaterialHost
         _staleRecoveries++;
         if (_staleRecoveries <= 5)
         {
-            try { OnRetry?.Invoke(); } catch { }
+            RequestRetrySoon();
             return;
         }
         // 反复失效（窗口在不停重建）→ 放弃合成材质，回退系统背板，避免一直闪烁 / 全透明
@@ -257,7 +270,7 @@ public static class FloatScheduleWinUi11MaterialHost
         }
 
         readonly TopLevel _topLevel;
-        readonly Control _card;
+        Control _card;
         readonly object _syncRoot;
         readonly object _rootChildren;
         readonly object _hostVisual;
@@ -275,6 +288,9 @@ public static class FloatScheduleWinUi11MaterialHost
         readonly object _window;
         bool _stale;
         PixelRect _lastRect = new(-1, -1, 0, 0);
+        double _cornerRadius;
+        uint _lastAccentArgb;
+        double _lastAccentIntensity = -1;
 
         Session(TopLevel topLevel, Control card, int material, object syncRoot, object rootChildren,
             object hostContainer, object hostVisual, object blurVisual, object? baseBrush,
@@ -308,6 +324,34 @@ public static class FloatScheduleWinUi11MaterialHost
 
         public bool IsFor(TopLevel topLevel, Control card) => ReferenceEquals(_topLevel, topLevel) && ReferenceEquals(_card, card);
 
+        /// <summary>
+        /// 内容重建（每次重渲染都会生成新的卡片控件）时更换矩形跟随目标，**不重建材质视觉**：
+        /// 否则每次内容重建都会先拆后建，表现为固定周期闪烁一次。
+        /// 顺带同步圆角 / 着色（主题或设置变化时只需更新几何与窗口级着色，不必重建）。
+        /// </summary>
+        public void Rebind(Control card, double cornerRadius, Color tint, double intensity)
+        {
+            _card = card;
+            if (Math.Abs(cornerRadius - _cornerRadius) > 0.01 && _roundedGeometry != null)
+            {
+                _cornerRadius = cornerRadius;
+                Invoke(_roundedGeometry, tRoundedGeometry!, "SetCornerRadius", new Vector2((float)cornerRadius, (float)cornerRadius));
+            }
+            if (_ownsAccentUnderlay)
+            {
+                uint argb = ((uint)255 << 24) | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
+                // 只在着色/强度真的变了才重设（每次重绘都调用窗口级 API 会造成可见闪烁）
+                if (argb != _lastAccentArgb || Math.Abs(intensity - _lastAccentIntensity) > 0.01)
+                {
+                    _lastAccentArgb = argb;
+                    _lastAccentIntensity = intensity;
+                    bool dark = (tint.R * 0.299 + tint.G * 0.587 + tint.B * 0.114) / 255.0 < 0.5;
+                    FloatScheduleNativeBackdrop.Apply(_hwnd, 1, dark, argb, intensity, 0);
+                }
+            }
+            UpdateRect();
+        }
+
         public bool IsFor(TopLevel topLevel) => ReferenceEquals(_topLevel, topLevel);
 
         public static bool IsReady(TopLevel topLevel)
@@ -318,7 +362,10 @@ public static class FloatScheduleWinUi11MaterialHost
                 if (platform == null) return false;
                 var surface = Field(platform, "_glSurface");
                 if (surface == null || tSurface == null || !tSurface.IsInstanceOfType(surface)) return false;
-                return Field(surface, "_window") != null;
+                var window = Field(surface, "_window");
+                if (window == null) return false;
+                // 交换链视觉必须已经就绪（InsertBelow 的锚点），否则这次挂载注定失败。
+                return Field(window, "_visual") != null && Field(window, "_target") != null;
             }
             catch (Exception ex) { LastError = "IsReady: " + ex.Message; return false; }
         }
@@ -446,18 +493,19 @@ public static class FloatScheduleWinUi11MaterialHost
             {
                 var platform = _topLevel.PlatformImpl;
                 if (platform == null) return true;
+                // 只比较"托管侧真实持有的对象"（字段里存的就是同一个包装对象）：
+                //   合成表面换了（窗口重建 / 渲染后端切换）或合成窗口换了，材质视觉一定跟着作废。
+                // 注意：不能比较 Target.Root / IVisualCollection 这类"每次 getter 都新建包装"的对象，
+                //   它们的引用恒不相等，会把正常会话判成失效 → 反复卸载重挂 → 最终误判不可用（材质效果消失）。
                 var surface = Field(platform, "_glSurface");
                 if (surface == null || !ReferenceEquals(surface, _surface)) return true;
                 var window = Field(surface, "_window");
                 if (window == null || !ReferenceEquals(window, _window)) return true;
-                var target = Field(window, "_target");
-                var root = Property(target, tTarget!, "Root");
-                if (root == null) return true;
-                var container = QI(root, tContainerVisual!);
-                var children = Property(container, tContainerVisual!, "Children");
-                return children == null || !ReferenceEquals(children, _rootChildren);
+                return false;
             }
-            catch { return true; }
+            // 反射异常一律当作"没失效"：宁可继续用现有会话（UpdateRect 会自然修正），
+            //   也不要因为一次反射抖动就把材质卸掉。
+            catch { return false; }
         }
 
         /// <summary>按卡片在当前窗口内的矩形更新材质容器的偏移 / 尺寸 / 裁剪几何。</summary>

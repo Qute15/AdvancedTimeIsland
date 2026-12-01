@@ -3060,7 +3060,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         bool nativeBackdrop = FloatScheduleMaterialApplier.SupportsSystemBackdrop(ResolveMaterialAv())
             && FloatScheduleNativeBackdrop.SupportsThisSystem
             && !(FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(ResolveMaterialAv())
-                 && FloatScheduleMaterialApplier.MaterialAttached);
+                 && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending));
         bool wantLayered = through || (!_settings.FloatingSchedulePreventCapture && !nativeBackdrop);
         if (wantLayered) ex |= WS_EX_LAYERED_AV;
         else ex &= ~WS_EX_LAYERED_AV;
@@ -5841,7 +5841,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             //   该库在 Win11 自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入 Windows.UI.Composition 合成笔刷，
             //   因此这里不能再叠 DWM 系统背板 / 窗口级亚克力（会变成两层模糊发灰），窗口保持纯 Transparent。
             if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
-                && FloatScheduleMaterialApplier.MaterialAttached)
+                && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending))
             {
                 FloatScheduleNativeBackdrop.Apply(hwnd, 0, dark, 0, 0, 0);   // 清掉上一次可能残留的系统背板
                 if (_lastTransparencyModeAv == 0) return;

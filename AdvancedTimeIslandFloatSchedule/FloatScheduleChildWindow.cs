@@ -946,7 +946,7 @@ internal sealed class FloatScheduleChildWindow : Window
             // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
             //   该库自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入合成笔刷，不能再叠 DWM 系统背板 / 窗口级亚克力。
             if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
-                && FloatScheduleMaterialApplier.MaterialAttached)
+                && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending))
             {
                 FloatScheduleNativeBackdrop.Apply(hwnd, 0, _snap.DarkTheme, 0, 0, 0);   // 清掉上一次残留的系统背板
                 TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
@@ -1362,7 +1362,7 @@ internal sealed class FloatScheduleChildWindow : Window
                 FloatScheduleMaterialApplier.SupportsSystemBackdrop(_snap.Material)
                 && FloatScheduleNativeBackdrop.SupportsThisSystem
                 && !(FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(_snap.Material)
-                     && FloatScheduleMaterialApplier.MaterialAttached));
+                     && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending)));
             FloatScheduleNative.ApplyExStyles(hwnd, target);
         }
         catch { }
