@@ -57,8 +57,12 @@ public static class FloatScheduleScreenCapture
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
     [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint lines, byte[] bits, ref BITMAPINFO bi, uint usage);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string? lpWindowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string lpClassName, string? lpWindowName);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
 
     const uint PW_RENDERFULLCONTENT = 0x00000002;   // PrintWindow：按当前合成内容绘制（含桌面图标）
 
@@ -218,50 +222,129 @@ public static class FloatScheduleScreenCapture
     {
         try
         {
+            // 【为什么要分层】桌面图标并不总在 Progman 的绘制结果里：
+            //   默认布局下 SHELLDLL_DefView 是 Progman 的子窗口，PrintWindow(Progman) 会连图标一起画；
+            //   但第三方桌面工具 / 某些 Win10 布局会把它挂到 WorkerW 下，此时 Progman 只有壁纸、没有图标。
+            //   所以分成两层抓：Progman 取壁纸底图，SHELLDLL_DefView 取图标（黑底不透明），再把非黑像素叠加。
             IntPtr progman = FindWindow("Progman", null);
             if (progman == IntPtr.Zero) return false;
             if (!GetWindowRect(progman, out RECT r)) return false;
             int dw = r.Right - r.Left, dh = r.Bottom - r.Top;
             if (dw <= 4 || dh <= 4 || dw > 16384 || dh > 16384) return false;
 
-            IntPtr screen = GetDC(IntPtr.Zero);
-            IntPtr mem = CreateCompatibleDC(screen);
-            IntPtr bmp = CreateCompatibleBitmap(screen, dw, dh);
-            IntPtr old = SelectObject(mem, bmp);
-            var bits = new byte[dw * dh * 4];
-            bool ok = false;
-            int got = 0;
-            try
-            {
-                ok = PrintWindow(progman, mem, PW_RENDERFULLCONTENT);
-                if (ok)
-                {
-                    var bi = new BITMAPINFO
-                    {
-                        bmiHeader = new BITMAPINFOHEADER
-                        {
-                            biSize = 40, biWidth = dw, biHeight = -dh, biPlanes = 1, biBitCount = 32,
-                            biCompression = 0, biSizeImage = dw * dh * 4,
-                        },
-                        bmiColors = new uint[4],
-                    };
-                    got = GetDIBits(mem, bmp, 0, (uint)dh, bits, ref bi, 0);
-                }
-            }
-            finally
-            {
-                SelectObject(mem, old);
-                DeleteObject(bmp);
-                DeleteDC(mem);
-                ReleaseDC(IntPtr.Zero, screen);
-            }
-            if (!ok || got <= 0) return false;
+            byte[]? bits = CaptureWindowBits(progman, dw, dh);
+            if (bits == null) return false;
+
+            // 叠加桌面图标层：失败也不影响壁纸底图（只是没图标，不会更糟）
+            try { OverlayDesktopIcons(bits, dw, dh, r.Left, r.Top); }
+            catch { /* 图标层异常则保留纯壁纸结果 */ }
+
             _desktopBits = bits;
             _desktopW = dw; _desktopH = dh;
             _desktopX = r.Left; _desktopY = r.Top;
             return true;
         }
         catch { return false; }
+    }
+
+    /// <summary>PrintWindow 抓一个窗口到 top-down BGRA 缓冲；失败返回 null。</summary>
+    static byte[]? CaptureWindowBits(IntPtr hwnd, int w, int h)
+    {
+        IntPtr screen = GetDC(IntPtr.Zero);
+        IntPtr mem = CreateCompatibleDC(screen);
+        IntPtr bmp = CreateCompatibleBitmap(screen, w, h);
+        IntPtr old = SelectObject(mem, bmp);
+        var bits = new byte[w * h * 4];
+        bool ok = false;
+        int got = 0;
+        try
+        {
+            ok = PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT);
+            if (ok)
+            {
+                var bi = new BITMAPINFO
+                {
+                    bmiHeader = new BITMAPINFOHEADER
+                    {
+                        biSize = 40, biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32,
+                        biCompression = 0, biSizeImage = w * h * 4,
+                    },
+                    bmiColors = new uint[4],
+                };
+                got = GetDIBits(mem, bmp, 0, (uint)h, bits, ref bi, 0);
+            }
+        }
+        finally
+        {
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+        return ok && got > 0 ? bits : null;
+    }
+
+    /// <summary>把桌面图标层（SHELLDLL_DefView，黑底不透明）的非黑像素叠加到壁纸缓冲上。</summary>
+    static void OverlayDesktopIcons(byte[] wallpaper, int dw, int dh, int wallX, int wallY)
+    {
+        IntPtr defView = FindDesktopDefView();
+        if (defView == IntPtr.Zero) return;
+        if (!GetWindowRect(defView, out RECT ir)) return;
+        int iw = ir.Right - ir.Left, ih = ir.Bottom - ir.Top;
+        if (iw <= 4 || ih <= 4 || iw > 16384 || ih > 16384) return;
+
+        byte[]? iconBits = CaptureWindowBits(defView, iw, ih);
+        if (iconBits == null) return;
+
+        // 图标层与桌面底图的重叠区域（屏幕坐标 → 各自缓冲内的偏移）
+        int ix = Math.Max(ir.Left, wallX), iy = Math.Max(ir.Top, wallY);
+        int ex = Math.Min(ir.Right, wallX + dw), ey = Math.Min(ir.Bottom, wallY + dh);
+        int cw = ex - ix, ch = ey - iy;
+        if (cw <= 0 || ch <= 0) return;
+        int isx = ix - ir.Left, isy = iy - ir.Top;      // 图标缓冲起点
+        int dsx = ix - wallX, dsy = iy - wallY;         // 壁纸缓冲起点
+
+        // PrintWindow(SHELLDLL_DefView) 得到的是黑底 + 图标，alpha 恒为 255。
+        // 用"三通道都很暗"判定为背景像素跳过；图标文字/图形保留原色覆盖。
+        const int BG = 24;
+        for (int row = 0; row < ch; row++)
+        {
+            int from = ((isy + row) * iw + isx) * 4;
+            int to = ((dsy + row) * dw + dsx) * 4;
+            for (int col = 0; col < cw; col++, from += 4, to += 4)
+            {
+                byte b = iconBits[from], g = iconBits[from + 1], rr = iconBits[from + 2];
+                if (b < BG && g < BG && rr < BG) continue;
+                wallpaper[to] = b;
+                wallpaper[to + 1] = g;
+                wallpaper[to + 2] = rr;
+                wallpaper[to + 3] = 255;
+            }
+        }
+    }
+
+    /// <summary>找桌面图标宿主 SHELLDLL_DefView：先在 Progman 下找，找不到再遍历 WorkerW。</summary>
+    static IntPtr FindDesktopDefView()
+    {
+        IntPtr progman = FindWindow("Progman", null);
+        if (progman != IntPtr.Zero)
+        {
+            IntPtr dv = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (dv != IntPtr.Zero) return dv;
+        }
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, _) =>
+        {
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(h, sb, sb.Capacity);
+            if (sb.ToString() == "WorkerW")
+            {
+                IntPtr dv = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (dv != IntPtr.Zero) { found = dv; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
     }
 
     static bool CaptureRegion(int x, int y, int w, int h, byte[] dst, int strideW, int strideH)

@@ -1,3 +1,8 @@
+## [2.0.7.4]
+
+### 修复
+- **修复 2.0.7.3 中 Windows 10 云母 / 亚克力近似的背景缺少桌面图标（仅 Avalonia 版）**：2.0.7.3 只用 `PrintWindow(Progman, PW_RENDERFULLCONTENT)` 抓桌面层，在默认布局下图标（位于 `SHELLDLL_DefView`）会随 Progman 一起绘制，但在部分 Win10 布局 / 第三方桌面工具环境下 `SHELLDLL_DefView` 被挂到 `WorkerW` 下，`PrintWindow(Progman)` 只画得出壁纸、图标丢失。现在桌面层改为分层捕获再合成：先抓 Progman 得壁纸底图，再单独找 `SHELLDLL_DefView`（Progman 下找不到则遍历 `WorkerW`）抓图标层，把非黑像素（黑为透明）叠加到壁纸底图。两层仍共用 1.5 秒缓存，不影响拖动跟手；图标层抓取失败时保留纯壁纸结果，行为不劣于旧版。Win11 / WPF 版与液态玻璃路径不受影响。
+
 ## [2.0.7.3]
 
 ### 修复
