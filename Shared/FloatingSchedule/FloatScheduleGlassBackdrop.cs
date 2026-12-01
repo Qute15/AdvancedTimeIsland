@@ -166,8 +166,9 @@ public sealed class FloatScheduleGlassBackdrop
         => CaptureAndProcess(hwnd, w, h, cornerPx, refract: true);
 
     /// <summary>
-    /// 【Win10 云母/亚克力近似（Issue #14）】只抓卡片背后的原始桌面像素，不做折射；
-    /// 模糊与着色由卡片材质层完成。抓帧复用与折射完全相同的后端与捕获排除逻辑，避免自拍黑块。
+    /// 【Win10 云母/亚克力近似（Issue #14）】只抓"桌面层"（壁纸 + 桌面图标，不含应用窗口），
+    /// 不做折射；模糊与着色由卡片材质层完成。云母语义是透出壁纸，因此这里走 Progman 桌面窗口
+    /// 捕获（见 FloatScheduleScreenCapture.TryCaptureDesktopRegion），而不是整屏 BitBlt。
     /// </summary>
     public bool CaptureRaw(IntPtr hwnd, int w, int h)
         => CaptureAndProcess(hwnd, w, h, 0, refract: false);
@@ -218,14 +219,27 @@ public sealed class FloatScheduleGlassBackdrop
 
                 bool capOk;
                 lock (_captureLock)
-                    capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!);
-                if (!capOk) { LastRejectReason = "BitBlt / GetDIBits 抓帧失败"; return false; }
+                {
+                    if (refract)
+                        capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!);
+                    else
+                    {
+                        // Win10 云母/亚克力：只要壁纸 + 桌面图标，绝不把下层应用窗口糊进背景。
+                        // 失败时（多显示器副屏 / PrintWindow 不可用）回退整屏抓帧，保证背景不空。
+                        capOk = FloatScheduleScreenCapture.TryCaptureDesktopRegion(ox, oy, w, h, _src!);
+                        if (!capOk)
+                            capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!);
+                    }
+                }
+                if (!capOk) { LastRejectReason = "桌面层 / BitBlt 抓帧失败"; return false; }
 
                 // 【纯黑防御 + 排除失效自愈】自身被排除出捕获时，DWM 有时会把窗口区域返回为纯黑：
                 //   窗口隐藏-显示后、或截图工具重配捕获会话后，此前设置的捕获亲和性在 DWM 侧会失效/错配，
                 //   于是一路抓到纯黑 → 每帧都被丢弃 → 玻璃整块丢折射且永不恢复。
                 //   这里主动归还一次排除，下一帧的 EnsureCaptureExclusion 会重新设置，绝大多数情况下即可恢复抓帧。
-                if (IsNearlyAllBlack(_src!, w, h))
+                // 桌面层捕获（云母/亚克力）不需要捕获排除：PrintWindow 抓的是 Progman 自身，
+                // 不含悬浮窗；深色壁纸也可能触发"全黑"判定，故这条自愈只对整屏捕获生效。
+                if (refract && IsNearlyAllBlack(_src!, w, h))
                 {
                     LastRejectReason = "抓到纯黑帧（捕获排除可能失效）";
                     // 连续黑帧达到阈值才归还捕获排除（重新设置排除后的头一两帧本来就可能是黑的，

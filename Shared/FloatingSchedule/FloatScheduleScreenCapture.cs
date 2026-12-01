@@ -57,6 +57,10 @@ public static class FloatScheduleScreenCapture
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
     [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint lines, byte[] bits, ref BITMAPINFO bi, uint usage);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+    const uint PW_RENDERFULLCONTENT = 0x00000002;   // PrintWindow：按当前合成内容绘制（含桌面图标）
 
 
     /// <summary>
@@ -170,6 +174,94 @@ public static class FloatScheduleScreenCapture
     {
         if (w <= 0 || h <= 0 || dst.Length < w * h * 4) return false;
         return CaptureRegion(x, y, w, h, dst, w, h);
+    }
+
+    // ===== 桌面（壁纸 + 图标）专用捕获 =====
+    // 云母 / 亚克力的语义是"透出壁纸"，不该把其它应用窗口一起糊进来。整屏 BitBlt 抓到的是
+    // 所有下层窗口的合成画面，做不到这一点；PrintWindow(Progman, PW_RENDERFULLCONTENT) 只绘制
+    // 桌面窗口自身（壁纸 + SHELLDLL_DefView 的图标），不含任何应用窗口。
+    // 因为壁纸 / 图标基本静止，整张桌面不必每次采样都抓（实测约 19ms）——低频刷新一张缓存，
+    // 拖动时只按卡片当前位置从缓存裁一块，纯内存拷贝，既跟手又省 CPU。
+    const long DesktopCacheTtlMs = 1500;
+    static readonly object _desktopLock = new();
+    static byte[]? _desktopBits;
+    static int _desktopW, _desktopH, _desktopX, _desktopY;
+    static long _desktopTick;
+
+    /// <summary>
+    /// 抓屏幕区域的"桌面层"（壁纸 + 图标，不含应用窗口）到 dst（BGRA，top-down，stride = w*4）。
+    /// 区域不在桌面窗口内（多显示器副屏）或捕获失败时返回 false，调用方回退整屏 BitBlt。
+    /// </summary>
+    public static bool TryCaptureDesktopRegion(int x, int y, int w, int h, byte[] dst)
+    {
+        if (w <= 0 || h <= 0 || dst.Length < w * h * 4) return false;
+        lock (_desktopLock)
+        {
+            long now = Environment.TickCount64;
+            if (_desktopBits == null || now - _desktopTick > DesktopCacheTtlMs)
+            {
+                if (!RefreshDesktopCacheLocked()) return false;
+                _desktopTick = now;
+            }
+            int sx = x - _desktopX, sy = y - _desktopY;
+            if (sx < 0 || sy < 0 || sx + w > _desktopW || sy + h > _desktopH) return false;
+            int srcStride = _desktopW * 4;
+            int from = sy * srcStride + sx * 4;
+            int to = 0;
+            for (int row = 0; row < h; row++, from += srcStride, to += w * 4)
+                Buffer.BlockCopy(_desktopBits!, from, dst, to, w * 4);
+            return true;
+        }
+    }
+
+    static bool RefreshDesktopCacheLocked()
+    {
+        try
+        {
+            IntPtr progman = FindWindow("Progman", null);
+            if (progman == IntPtr.Zero) return false;
+            if (!GetWindowRect(progman, out RECT r)) return false;
+            int dw = r.Right - r.Left, dh = r.Bottom - r.Top;
+            if (dw <= 4 || dh <= 4 || dw > 16384 || dh > 16384) return false;
+
+            IntPtr screen = GetDC(IntPtr.Zero);
+            IntPtr mem = CreateCompatibleDC(screen);
+            IntPtr bmp = CreateCompatibleBitmap(screen, dw, dh);
+            IntPtr old = SelectObject(mem, bmp);
+            var bits = new byte[dw * dh * 4];
+            bool ok = false;
+            int got = 0;
+            try
+            {
+                ok = PrintWindow(progman, mem, PW_RENDERFULLCONTENT);
+                if (ok)
+                {
+                    var bi = new BITMAPINFO
+                    {
+                        bmiHeader = new BITMAPINFOHEADER
+                        {
+                            biSize = 40, biWidth = dw, biHeight = -dh, biPlanes = 1, biBitCount = 32,
+                            biCompression = 0, biSizeImage = dw * dh * 4,
+                        },
+                        bmiColors = new uint[4],
+                    };
+                    got = GetDIBits(mem, bmp, 0, (uint)dh, bits, ref bi, 0);
+                }
+            }
+            finally
+            {
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                ReleaseDC(IntPtr.Zero, screen);
+            }
+            if (!ok || got <= 0) return false;
+            _desktopBits = bits;
+            _desktopW = dw; _desktopH = dh;
+            _desktopX = r.Left; _desktopY = r.Top;
+            return true;
+        }
+        catch { return false; }
     }
 
     static bool CaptureRegion(int x, int y, int w, int h, byte[] dst, int strideW, int strideH)
