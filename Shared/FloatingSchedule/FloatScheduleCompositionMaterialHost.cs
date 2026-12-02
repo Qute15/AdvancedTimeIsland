@@ -99,11 +99,11 @@ public static class FloatScheduleCompositionMaterialHost
     }
 
     /// <summary>
-    /// 创建材质控件（尚未挂内容，调用方用 <see cref="SetChild"/> 挂上内容）。
-    /// tintColor/tintOpacity 与宿主语义一致：tint 取主题卡片色、opacity 取界面"背景不透明度"。
-    /// 不可用或创建失败返回 null。
+    /// 创建材质对象（MicaMaterial / AcrylicMaterial）。
+    /// 与 <see cref="TryCreate"/> 分开，是为了让调用方**复用**已挂载的材质控件时只替换 Material 实例：
+    /// 材质控件一旦离开可视树就会 Dispose 掉合成背板，重建控件必然让背景闪一帧。
     /// </summary>
-    public static Control? TryCreate(int material, CornerRadius cornerRadius, Color tintColor, double tintOpacity, double intensity)
+    public static object? TryCreateMaterial(int material, Color tintColor, double tintOpacity, double intensity)
     {
         if (!CanUse(material)) return null;
         try
@@ -127,6 +127,36 @@ public static class FloatScheduleCompositionMaterialHost
                 SetProperty(materialObj, "Saturation", 1.0 + 0.35 * it);
                 SetProperty(materialObj, "NoiseOpacity", 0.02 + 0.02 * it);
             }
+            return materialObj;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>替换已复用材质控件的 Material（库内部会走 MaterialChanged，不重建背板）。</summary>
+    public static bool SetMaterial(Control control, object material)
+    {
+        try
+        {
+            var prop = control.GetType().GetProperty("Material", BindingFlags.Public | BindingFlags.Instance);
+            if (prop == null || !prop.CanWrite) return false;
+            prop.SetValue(control, material);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 创建材质控件（尚未挂内容，调用方用 <see cref="SetChild"/> 挂上内容）。
+    /// tintColor/tintOpacity 与宿主语义一致：tint 取主题卡片色、opacity 取界面"背景不透明度"。
+    /// 不可用或创建失败返回 null。
+    /// </summary>
+    public static Control? TryCreate(int material, CornerRadius cornerRadius, Color tintColor, double tintOpacity, double intensity)
+    {
+        if (!CanUse(material)) return null;
+        try
+        {
+            var materialObj = TryCreateMaterial(material, tintColor, tintOpacity, intensity);
+            if (materialObj == null) return null;
 
             var control = Activator.CreateInstance(_controlType!) as Control;
             if (control == null) return null;

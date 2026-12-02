@@ -185,12 +185,12 @@
   - `rule` TR-9.2: vibe review actionable 清零
   - `rubric` TR-9.3: 交付说明完整（默认值变化/破坏性点/双模式限制）；1-5；>=4
 
-## Task 10:【遗留】悬浮窗背景周期性闪动
-- **Status**: `blocked`
-- **Blocked By**: 静态分析已到极限，需在真机（ClassIsland 2.0 / Avalonia 11.3）上取合成视觉树实时状态才能继续定位。
-- **Priority**: high
-- **Depends On**: None
-- **详见**: [大肥鱼的小本本.md](../../../大肥鱼的小本本.md) →「疑难杂症：悬浮窗背景周期性闪动（未解决）」（现象 / 已排除原因 / 11.3 互操作坐标 / 下一步定位 / 验证判据）
+## Task 10:【已解决】悬浮窗背景周期性闪动
+- **Status**: `completed`
+- **Root cause**: net10 宿主为 Avalonia 12.x，材质走 `CompositionMaterial.Avalonia`；该库材质控件离开可视树即 `Dispose` 合成背板，而悬浮窗每 5s 整表重建且每次都 `new` 一个新材质控件 → 背板被拆 → 下一帧才重挂 → 背景固定每 5s 闪一帧（net8 走 DWM 背板，与内容无关，故不闪）。
+- **Fix**: `FloatScheduleMaterialApplier.BuildCompositionMaterial` 复用材质控件（按 窗口+材质+圆角 缓存），重建只换 `Child`；着色/强度变化只换 `Material` 实例；新增 `FloatScheduleCompositionMaterialHost.TryCreateMaterial` / `SetMaterial`。
+- **Evidence**: 仓库外探针（Avalonia 12.1.4 + WinUIComposition + 5s 整表重建 + GDI 逐帧差分）：重建帧整窗 meanDiff 由 ≈14.5（约 3 万像素突变）降至 ≈0.6（普通刷新帧同量级）。
+- **详见**: [大肥鱼的小本本.md](../../../大肥鱼的小本本.md) →「疑难杂症：悬浮窗背景周期性闪动（已解决）」
 - **Test Requirements**:
   - `rule` TR-10.1: 连续运行 ≥10 分钟、悬浮窗内容每隔 ≤1s 刷新一次，背景不出现可见闪动（录屏逐帧走查）
   - `rule` TR-10.2: 材质切换（云母 ↔ 亚克力 ↔ 半透明）各 20 次不闪、不残留、不失活

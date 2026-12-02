@@ -29,7 +29,13 @@ public static class FloatScheduleWinUi11MaterialHost
 {
     static Session? _session;
 
-    static readonly bool _supported = Probe();
+    // 支持状态：0=未探测 / 1=支持 / -1=永久不支持（非 Windows 或非 Avalonia 11.3）。
+    // 【不能一次性 readonly 缓存失败】：本宿主做 QI 依赖 MicroCom.Runtime，而该程序集要等 Avalonia
+    //   自己的 WinRT 合成路径跑起来才会被加载。悬浮窗建得越早（启动提速后第一帧就建窗），首次探测越可能
+    //   在它被加载之前发生——若把那次失败当永久结论，就会"一启动就回退系统 DWM"（还要等重启才恢复）。
+    //   故：永久性原因（平台/版本）直接记 -1，加载时序类原因按 0.5s 限频重试。
+    static int _supportState;
+    static long _lastProbeTickMs;
 
     /// <summary>最近一次失败原因（诊断用：宿主日志会带上它）。</summary>
     public static string? LastError { get; internal set; }
@@ -63,7 +69,11 @@ public static class FloatScheduleWinUi11MaterialHost
     /// </summary>
     public static void RetryWhenReady(TopLevel topLevel)
     {
-        if (!CanUse(1) || _pendingTopLevel != null) return;
+        if (!CanUse(1) && !CanUse(2)) return;
+        // 旧窗口上的等待必须作废：窗口重建（EnsureWindow）后旧的 topLevel 已不再产生布局回调，
+        //   若继续把 _pendingTopLevel 当成"已有等待"，新窗口就永远注册不上 → 材质永远挂不上 → 回退 DWM。
+        if (_pendingTopLevel != null && !ReferenceEquals(_pendingTopLevel, topLevel)) CancelPendingRetry();
+        if (_pendingTopLevel != null) return;
         void Clear()
         {
             if (_pendingHandler != null) topLevel.LayoutUpdated -= _pendingHandler;
@@ -93,10 +103,10 @@ public static class FloatScheduleWinUi11MaterialHost
     }
 
     /// <summary>当前 Avalonia 是否为可复刻的 11.3.x（12.x 请走 CompositionMaterial.Avalonia）。</summary>
-    public static bool IsSupported => _supported;
+    public static bool IsSupported => SupportedNow();
 
     /// <summary>当前是否可尝试（系统 + Avalonia 版本 + 反射成员齐备）。</summary>
-    public static bool Available => _supported && !Unavailable;
+    public static bool Available => SupportedNow() && !Unavailable;
 
     /// <summary>该材质是否应走本宿主（1 云母 / 2 亚克力）。</summary>
     public static bool CanUse(int material) => Available && (material == 1 || material == 2);
@@ -105,7 +115,26 @@ public static class FloatScheduleWinUi11MaterialHost
     /// 窗口的 WinUI 合成器是否已就绪（首帧渲染后才创建 WinUiCompositedWindow）。
     /// 未就绪时调用方应"本次回退、稍后重试"，不要标记为不可用。
     /// </summary>
-    public static bool IsWindowReady(TopLevel topLevel) => _supported && !Unavailable && Session.IsReady(topLevel);
+    public static bool IsWindowReady(TopLevel topLevel) => SupportedNow() && !Unavailable && Session.IsReady(topLevel);
+
+    /// <summary>
+    /// 支持性尚无定论（未探测 / 探测因加载时序失败但可重试）。
+    /// 窗口侧据此在"还没探出结果"时先别套系统背板，避免一启动就闪出 DWM 再被材质顶掉。
+    /// </summary>
+    public static bool SupportPending => Volatile.Read(ref _supportState) == 0;
+
+    /// <summary>探测（可重试）：永久性原因记 -1，加载时序类原因保持 0 以便稍后重探。</summary>
+    static bool SupportedNow()
+    {
+        if (Volatile.Read(ref _supportState) == 1) return true;
+        if (Volatile.Read(ref _supportState) == -1) return false;
+        var now = Environment.TickCount64;
+        if (now - Volatile.Read(ref _lastProbeTickMs) < 500) return false;   // 限频：最多每 0.5s 探一次
+        Volatile.Write(ref _lastProbeTickMs, now);
+        if (!Probe()) return false;
+        Volatile.Write(ref _supportState, 1);
+        return true;
+    }
 
     /// <summary>
     /// 把材质挂到指定窗口（幂等：同一窗口同材质重复调用只更新跟踪）。
@@ -129,10 +158,11 @@ public static class FloatScheduleWinUi11MaterialHost
             var s = Session.TryCreate(topLevel, card, material, cornerRadius, tint, intensity);
             if (s == null)
             {
-                // 正常情况下第一次就该成功：仅在"合成器刚重建"这类单帧时序问题上补一次（下一帧），
-                //   连续 3 次仍失败说明是确定性原因（反射成员/ABI 不匹配），直接回退系统背板并记录原因。
+                // 正常情况下第一次就该成功：仅在"合成器刚重建"这类单帧时序问题上补一次（下一帧）。
+                // 启动窗口期内容忍更多次（宿主启动时渲染目标 / DPI / 主题可能连续重建几轮），
+                // 否则一启动就永久回退系统背板（表现为"启动直接到 dwm"）；窗口期外仍按 3 次判死。
                 _attachFailures++;
-                if (_attachFailures < 3) RequestRetryNextFrame();
+                if (_attachFailures < MaxAttachFailures) RequestRetryNextFrame();
                 else MarkUnavailable();
                 return false;
             }
@@ -146,11 +176,14 @@ public static class FloatScheduleWinUi11MaterialHost
             LastError = "TryAttach: " + ex.Message;
             Detach();
             _attachFailures++;
-            if (_attachFailures < 3) RequestRetryNextFrame();
+            if (_attachFailures < MaxAttachFailures) RequestRetryNextFrame();
             else MarkUnavailable();
             return false;
         }
     }
+
+    /// <summary>挂载失败判死阈值：启动窗口期放宽（宿主启动期间合成器可能连续重建），之后收紧。</summary>
+    static int MaxAttachFailures => FloatScheduleMaterialApplier.StartupMaterialPending ? 12 : 3;
 
     static bool _retryScheduled;
 
@@ -185,6 +218,26 @@ public static class FloatScheduleWinUi11MaterialHost
         _session != null && !_session.Stale && _session.IsFor(topLevel);
 
     /// <summary>
+    /// 当前会话的着色层是否画在合成视觉里。false（着色笔刷创建失败）时调用方必须自己补一层着色，
+    /// 否则卡片只剩模糊背板、观感发灰。
+    /// </summary>
+    public static bool TintInComposition => _session is { Stale: false } s && s.HasTint;
+
+    /// <summary>
+    /// 着色不透明度（CI 的 TintOpacity 语义；Win10 的双层亚克力需要更高的不透明度才像云母）。
+    /// 合成视觉与 Avalonia 兜底着色层必须用同一套算法，否则切换路径时颜色会跳变。
+    /// </summary>
+    public static uint ComputeTintArgb(int material, Color tint, double intensity)
+    {
+        double it = Math.Clamp(intensity, 0, 1);
+        double tintOpacity = material == 1
+            ? (FloatScheduleNativeBackdrop.DwmBackdropSupported ? 0.24 + 0.28 * it : 0.34 + 0.30 * it)
+            : 0.26 + 0.22 * it;
+        return ((uint)Math.Round(Math.Clamp(tintOpacity, 0, 1) * 255) << 24)
+            | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
+    }
+
+    /// <summary>
     /// 会话发现挂载点已失效（窗口重建了 WinUiCompositedWindow / 根视觉换了实例）：
     /// 立刻卸载旧会话并触发一次重渲染，由调用方重新挂载——否则背景会永久变全透明且不会回退。
     /// </summary>
@@ -192,7 +245,10 @@ public static class FloatScheduleWinUi11MaterialHost
     {
         Detach();
         _staleRecoveries++;
-        if (_staleRecoveries <= 5)
+        // 启动窗口期内容忍更多次重建（宿主启动时渲染目标 / DPI / 主题可能连续重建），
+        //   否则一启动就判死回退 DWM；上限仍存在，避免窗口不停重建时无限重挂造成闪烁。
+        var limit = FloatScheduleMaterialApplier.StartupMaterialPending ? 20 : 5;
+        if (_staleRecoveries <= limit)
         {
             RequestRetrySoon();
             return;
@@ -205,11 +261,12 @@ public static class FloatScheduleWinUi11MaterialHost
     {
         try
         {
+            if (!OperatingSystem.IsWindows()) { Volatile.Write(ref _supportState, -1); return false; }
             var win32 = typeof(Avalonia.Win32PlatformOptions).Assembly;
             var ver = win32.GetName().Version;
             // 只复刻 11.3.x：12.x 的私有 ABI 不同，且 12.x 直接复用 CompositionMaterial.Avalonia
-            if (ver == null || ver.Major != 11 || ver.Minor != 3) return false;
-            if (!OperatingSystem.IsWindows()) return false;
+            if (ver == null || ver.Major != 11 || ver.Minor != 3) { Volatile.Write(ref _supportState, -1); return false; }
+            // MicroCom.Runtime 未加载时这里会失败：属加载时序问题，不记永久不支持，稍后重探。
             return Session.ProbeTypes(win32);
         }
         catch (Exception ex) { LastError = "Probe: " + ex.Message; return false; }
@@ -340,6 +397,9 @@ public static class FloatScheduleWinUi11MaterialHost
 
         public bool Stale => _stale;
 
+        /// <summary>着色层是否真的画在合成视觉里（false → 调用方需要在 Avalonia 层补一层着色）。</summary>
+        public bool HasTint => _tintVisual != null && _tintBrush != null;
+
         public bool IsFor(TopLevel topLevel, Control card) => ReferenceEquals(_topLevel, topLevel) && ReferenceEquals(_card, card);
 
         /// <summary>
@@ -386,20 +446,6 @@ public static class FloatScheduleWinUi11MaterialHost
             _tintBrush = brush;
             _tintArgb = argb;
             DisposeObj(old);
-        }
-
-        /// <summary>
-        /// 着色不透明度（CI 的 TintOpacity 语义；Win10 的双层亚克力需要更高的不透明度才像云母）。
-        /// 合成视觉与 Avalonia 层必须用同一套算法，否则切换路径时颜色会跳变。
-        /// </summary>
-        internal static uint ComputeTintArgb(int material, Color tint, double intensity)
-        {
-            double it = Math.Clamp(intensity, 0, 1);
-            double tintOpacity = material == 1
-                ? (FloatScheduleNativeBackdrop.DwmBackdropSupported ? 0.24 + 0.28 * it : 0.34 + 0.30 * it)
-                : 0.26 + 0.22 * it;
-            return ((uint)Math.Round(Math.Clamp(tintOpacity, 0, 1) * 255) << 24)
-                | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
         }
 
         public bool IsFor(TopLevel topLevel) => ReferenceEquals(_topLevel, topLevel);
@@ -471,15 +517,37 @@ public static class FloatScheduleWinUi11MaterialHost
 
                 // 着色层也画在合成视觉里（SpriteVisual + 纯色笔刷），彻底脱离 Avalonia 帧：
                 //   内容重建时交换链可能提交一帧"没有着色"的画面，表现为背景闪烁。
-                tintVisual = Invoke(compositor, tCompositor!, "CreateSpriteVisual");
-                if (tintVisual == null) return null;
-                var tintVisual2 = QI(tintVisual, tVisual2!);
-                Invoke(tintVisual2, tVisual2!, "SetRelativeSizeAdjustment", new Vector2(1f, 1f));
-                Invoke(tintVisual, tVisual!, "SetIsVisible", 1);
-                tintBrush = CreateSolidBrush(compositor, tintArgb);
-                if (tintBrush == null) return null;
-                Invoke(tintVisual, tSpriteVisual!, "SetBrush", tintBrush);
-                Invoke(hostChildren, tVisualCollection!, "InsertAtTop", tintVisual);
+                // 【最佳努力】着色只是"叠色"，拿不到就跳过（不判整次挂载失败）：模糊背板照常工作，
+                //   着色改由 Avalonia 层补（调用方查 TintInComposition 决定要不要自己画）。
+                try
+                {
+                    tintVisual = Invoke(compositor, tCompositor!, "CreateSpriteVisual");
+                    if (tintVisual != null)
+                    {
+                        var tintVisual2 = QI(tintVisual, tVisual2!);
+                        Invoke(tintVisual2, tVisual2!, "SetRelativeSizeAdjustment", new Vector2(1f, 1f));
+                        Invoke(tintVisual, tVisual!, "SetIsVisible", 1);
+                        tintBrush = CreateSolidBrush(compositor, tintArgb);
+                        if (tintBrush == null)
+                        {
+                            DisposeObj(tintVisual);
+                            tintVisual = null;
+                        }
+                        else
+                        {
+                            Invoke(tintVisual, tSpriteVisual!, "SetBrush", tintBrush);
+                            Invoke(hostChildren, tVisualCollection!, "InsertAtTop", tintVisual);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LastError = "着色层失败（不影响背板）：" + ex.Message;
+                    DisposeObj(tintBrush);
+                    DisposeObj(tintVisual);
+                    tintVisual = null;
+                    tintBrush = null;
+                }
 
                 // 圆角裁剪（几何尺寸在 UpdateRect 里随矩形同步）
                 var compositor5 = QI(compositor, tCompositor5!);

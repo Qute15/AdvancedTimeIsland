@@ -79,6 +79,8 @@ public static class FloatScheduleMaterialApplier
         // 材质层必须铺满整卡（含原 Padding 区域），否则 card.Background=null 时会出现「1px 描边 + 透明空隙 + 内容」的空心框。
         // 做法：card.Padding 归零；内容内边距改由内层容器承载。
         card.Padding = new Thickness(0);
+        // 非云母/亚克力时释放复用的材质控件缓存（旧控件随可视树替换自然卸载）。
+        if (material != 1 && material != 2) ResetCompositionMaterialCache();
         // 非云母/亚克力（或非真实窗口）时卸载 11.3 合成材质视觉，避免材质残留在窗口里。
         if (osBackdrop && material != 1 && material != 2)
         {
@@ -189,25 +191,103 @@ public static class FloatScheduleMaterialApplier
         if (!FloatScheduleWinUi11MaterialHost.TryAttach(top, card, material, cr.TopLeft, tint, it))
             return null;   // 失败由宿主自己重试/判死，这里只回退本次绘制（窗口侧会补 DWM 背板）
         _winUi11Attached = true;
-        // 着色层已搬进合成视觉（见 FloatScheduleWinUi11MaterialHost：SpriteVisual + 纯色笔刷，与模糊背板同在
-        //   一张 Windows.UI.Composition 视觉树里）。这里若再叠一层 Avalonia 着色 Border，就等于画两遍着色，
-        //   而且内容重建时交换链会提交一帧"没有着色"的画面 → 背景周期性闪烁。故直接返回内容本身。
-        return content;
+        // 着色层优先由合成视觉绘制（与模糊背板同在 Windows.UI.Composition 视觉树里）：内容重建时交换链
+        //   不会提交"没有着色"的一帧，也就不会背景周期性闪烁。
+        //   只有在合成着色层创建失败（TintInComposition=false）时才由 Avalonia 补一层，避免只剩模糊背板发灰。
+        if (FloatScheduleWinUi11MaterialHost.TintInComposition) return content;
+        return WrapAvaloniaTint(content, material, tint, it, cr);
+    }
+
+    /// <summary>合成着色层不可用时的兜底：在 Avalonia 层叠一层着色 Border（与合成视觉同一套不透明度算法）。</summary>
+    static Control WrapAvaloniaTint(Control content, int material, Color tint, double intensity, CornerRadius cr)
+    {
+        uint argb = FloatScheduleWinUi11MaterialHost.ComputeTintArgb(material, tint, intensity);
+        var grid = new Grid();
+        grid.Children.Add(new Border
+        {
+            CornerRadius = cr,
+            IsHitTestVisible = false,
+            Background = new SolidColorBrush(Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb)),
+        });
+        grid.Children.Add(content);
+        return grid;
     }
 
     // 复用 ClassIsland 的材质实现（CompositionMaterial.Avalonia）：库不可用 / 创建失败返回 null，
     // 由调用方回退到系统原生材质（Win11 DWM 系统背板 / Win10 窗口级亚克力）。
     // tint 取主题卡片色、TintOpacity 按强度映射（与 CI 的 BackgroundOpacity 语义一致）。
+    //
+    // 【必须复用材质控件】该库在 OnDetachedFromVisualTree 里 Dispose 掉合成背板，
+    //   而悬浮窗每 5s 整表重建一次（FloatingScheduleService 的 5s 硬刷新）、每次重建都会生成全新的内容控件树。
+    //   若每次都 new 一个材质控件，旧控件被移出可视树 → 背板被拆 → 新控件要等下一帧才挂上，
+    //   表现为"背景（材质层）周期性地闪一下"（net8 走系统 DWM 背板，与内容无关，所以不闪；只有 net10 有问题）。
+    //   故：材质控件按（窗口 + 材质 + 圆角）缓存复用，重建时只换它的 Child；着色/强度变化只换 Material 实例。
+    static Control? _cmControl;
+    static TopLevel? _cmTop;
+    static int _cmMaterial = -1;
+    static CornerRadius _cmCorner;
+    static Color _cmTint;
+    static double _cmTintOpacity = double.NaN;
+    static double _cmIntensity = double.NaN;
+
     static Control? BuildCompositionMaterial(Control content, CornerRadius cr, int material, Color tint, double intensity)
     {
         if (!FloatScheduleCompositionMaterialHost.CanUse(material)) return null;
         double it = Math.Clamp(intensity, 0, 1);
         double tintOpacity = material == 1 ? 0.30 + 0.35 * it : 0.34 + 0.24 * it;
+        var top = TopLevel.GetTopLevel(content);
+        if (_cmControl != null && ReferenceEquals(_cmTop, top) && _cmMaterial == material && _cmCorner.Equals(cr))
+        {
+            if (!SameMaterialParams(tint, tintOpacity, it))
+            {
+                var mat = FloatScheduleCompositionMaterialHost.TryCreateMaterial(material, tint, tintOpacity, it);
+                if (mat == null || !FloatScheduleCompositionMaterialHost.SetMaterial(_cmControl, mat))
+                {
+                    ResetCompositionMaterialCache();
+                    return null;
+                }
+                RememberMaterialParams(tint, tintOpacity, it);
+            }
+            if (FloatScheduleCompositionMaterialHost.SetChild(_cmControl, content))
+            {
+                _libraryAttached = true;
+                return _cmControl;
+            }
+            ResetCompositionMaterialCache();
+        }
         var ctrl = FloatScheduleCompositionMaterialHost.TryCreate(material, cr, tint, tintOpacity, it);
         if (ctrl == null) return null;
         if (!FloatScheduleCompositionMaterialHost.SetChild(ctrl, content)) return null;
         _libraryAttached = true;
+        _cmControl = ctrl;
+        _cmTop = top;
+        _cmMaterial = material;
+        _cmCorner = cr;
+        RememberMaterialParams(tint, tintOpacity, it);
         return ctrl;
+    }
+
+    static bool SameMaterialParams(Color tint, double tintOpacity, double intensity) =>
+        _cmTint == tint
+        && Math.Abs(_cmTintOpacity - tintOpacity) < 0.005
+        && Math.Abs(_cmIntensity - intensity) < 0.005;
+
+    static void RememberMaterialParams(Color tint, double tintOpacity, double intensity)
+    {
+        _cmTint = tint;
+        _cmTintOpacity = tintOpacity;
+        _cmIntensity = intensity;
+    }
+
+    /// <summary>释放材质控件缓存（切到非云母/亚克力、窗口重建时调用；旧控件随可视树替换自然卸载）。</summary>
+    static void ResetCompositionMaterialCache()
+    {
+        _cmControl = null;
+        _cmTop = null;
+        _cmMaterial = -1;
+        _cmCorner = default;
+        _cmTintOpacity = double.NaN;
+        _cmIntensity = double.NaN;
     }
 
     // 最近一次 Apply 里"材质是否真的挂上了窗口"（窗口侧据此决定要不要退回系统 DWM 背板，
@@ -246,7 +326,11 @@ public static class FloatScheduleMaterialApplier
     /// 这两种情况窗口都必须保持纯 Transparent，且不能再应用 DWM 系统背板 / 窗口级亚克力。
     /// </summary>
     public static bool PrefersNativeCompositionMaterial(int material) =>
-        PrefersCompositionMaterial(material) || FloatScheduleWinUi11MaterialHost.CanUse(material);
+        PrefersCompositionMaterial(material)
+        || FloatScheduleWinUi11MaterialHost.CanUse(material)
+        // 11.3 宿主还没探出结论（启动早期 MicroCom.Runtime 尚未加载）时也按"要走合成材质"处理：
+        //   否则第一帧就会先套上系统 DWM 背板，随后材质挂上再撤掉，表现为"启动直接到 dwm"。
+        || (FloatScheduleWinUi11MaterialHost.SupportPending && (material == 1 || material == 2));
 
     // ===== 编辑器预览：自绘路径（背景透卡由调用方提供，承载被模糊的示例背景）=====
     // 1 云母（预览）：编辑器为不透明窗口，采不到系统云母背板 → 用示例壁纸（轻模糊）近似"壁纸底"，
