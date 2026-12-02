@@ -22,6 +22,18 @@ public enum FloatScheduleIpcMsgType
     Error = 18,      // {Code, Message}
     ExitRequested = 19,  // 用户通过子进程托盘图标选择"退出"：插件据此关闭悬浮时间表且不再自动重启
     Size = 20,       // {Width, Height} 卡片尺寸（DIP）：插件据此记忆"退出时的窗口大小"，供下次空窗期占位
+    Command = 21,    // {Action} 子进程托盘菜单命令：插件按 Action 执行打开设置页/切换层级/复位/重启等
+}
+
+/// <summary>子进程托盘菜单下发给插件的命令名（与 <see cref="FloatScheduleIpcMsgType.Command"/> 配套）。</summary>
+public static class FloatScheduleTrayCommand
+{
+    public const string OpenSettings = "openSettings";
+    public const string OpenAdvancedSettings = "openAdvancedSettings";
+    public const string SetLayerTopmost = "layerTopmost";
+    public const string SetLayerBottom = "layerBottom";
+    public const string ResetWindow = "resetWindow";
+    public const string Restart = "restart";
 }
 
 /// <summary>Init 消息体。</summary>
@@ -71,6 +83,12 @@ public sealed class FloatScheduleSizePayload
     public double Height { get; set; }
 }
 
+/// <summary>Command 消息体：动作名见 <see cref="FloatScheduleTrayCommand"/>。</summary>
+public sealed class FloatScheduleCommandPayload
+{
+    public string? Action { get; set; }
+}
+
 public static class FloatScheduleIpc
 {
     /// <summary>固定命名管道名（服务器=插件进程）。</summary>
@@ -83,8 +101,9 @@ public static class FloatScheduleIpc
     /// 升版本后，旧子进程在 Init 阶段发现版本不符会自行退出（ExitCodeSelfUpdate），插件随即启动与自身匹配的新实例。
     /// 因此**凡是新增/修改快照字段或子进程行为，都必须同步升版本**。
     /// v3：新增 Size 消息（子进程回报卡片尺寸）与快照的 SizeWidth/SizeHeight（空窗期占位尺寸）。
+    /// v4：新增 Command 消息（子进程托盘菜单改为完整菜单：打开设置/高级设置/层级/隐藏/复位/重启/退出至内置）。
     /// </summary>
-    public const int ProtocolVersion = 3;
+    public const int ProtocolVersion = 4;
 
     /// <summary>子进程单实例 Mutex 名（"单实例保护"开启时使用）。</summary>
     public const string SingleInstanceMutexName = @"Global\AdvancedTimeIsland.FloatSchedule.v2";

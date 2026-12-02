@@ -36,6 +36,7 @@ internal sealed class FloatScheduleChildWindow : Window
     FloatScheduleWindowSettings _snap = new();
     bool _initialPositionApplied;
     bool _hostVisible = true;          // 插件 HideMode 判定结果（false=被要求隐藏）
+    bool _trayHidden;                  // 托盘菜单手动隐藏（独立于插件判定；再次点托盘可显示）
     bool _firstDataReceived;
     int _exitRequested;                // 托盘"退出"幂等标记（Command 与 Click 双挂，防止重复处理）
 
@@ -432,7 +433,7 @@ internal sealed class FloatScheduleChildWindow : Window
 
     Task RefreshGlassBackdropAsync()
     {
-        if (_snap.Material != 3 || !_hostVisible) return Task.CompletedTask;
+        if (_snap.Material != 3 || !EffectiveVisible) return Task.CompletedTask;
         if (!_glassSampleAllowed) return Task.CompletedTask;   // 隐藏 / 过渡动画中：不采样
         var hwnd = Hwnd;
         if (hwnd == IntPtr.Zero) return Task.CompletedTask;
@@ -741,7 +742,7 @@ internal sealed class FloatScheduleChildWindow : Window
                             StopInitTimeoutGuard();
                             StopStartupGuard();
                             StopReconnectGuard();
-                            if (_hostVisible) { try { Show(); } catch { } ApplyWindowLayer(); ArmPositionReportingAfterSettle(); PingRenderKeepAlive(); ResumeGlassSampling(); }
+                            if (EffectiveVisible) { try { Show(); } catch { } ApplyWindowLayer(); ArmPositionReportingAfterSettle(); PingRenderKeepAlive(); ResumeGlassSampling(); }
                             // 托盘图标（原生 Win32 实现，独立于本窗口，无需等待窗口就绪）
                             try { FloatScheduleApp.Self?.EnsureTrayIcon(); } catch { }
                         }
@@ -816,6 +817,34 @@ internal sealed class FloatScheduleChildWindow : Window
         };
         t.Start();
     }
+
+    // ===================== 托盘菜单：其余命令统一交由插件执行 =====================
+    //  打开设置页 / 高级外观 / 层级 / 复位 / 重启都必须走 ClassIsland 进程（设置持久化与页面导航在宿主内），
+    //  子进程只负责把动作名经管道发过去，不自行改设置，避免两侧状态分叉。
+
+    /// <summary>当前是否置顶（托盘菜单勾选态）。</summary>
+    public bool IsTopmost => _snap.Layer == 1;
+
+    /// <summary>是否被托盘菜单手动隐藏。</summary>
+    public bool IsTrayHidden => _trayHidden;
+
+    void SendTrayCommand(string action) =>
+        _pipe.Send(FloatScheduleIpcMsgType.Command, new FloatScheduleCommandPayload { Action = action });
+
+    public void RequestOpenSettings() => SendTrayCommand(FloatScheduleTrayCommand.OpenSettings);
+
+    public void RequestOpenAdvancedSettings() => SendTrayCommand(FloatScheduleTrayCommand.OpenAdvancedSettings);
+
+    public void RequestSetLayerTopmost() => SendTrayCommand(FloatScheduleTrayCommand.SetLayerTopmost);
+
+    public void RequestSetLayerBottom() => SendTrayCommand(FloatScheduleTrayCommand.SetLayerBottom);
+
+    public void RequestResetWindow() => SendTrayCommand(FloatScheduleTrayCommand.ResetWindow);
+
+    public void RequestRestart() => SendTrayCommand(FloatScheduleTrayCommand.Restart);
+
+    /// <summary>托盘"隐藏悬浮窗/显示悬浮窗"：切到 UI 线程改可见性。</summary>
+    public void ToggleTrayHidden() => Dispatcher.UIThread.Post(() => SetTrayHidden(!_trayHidden));
 
     // ===================== 数据应用 =====================
 
@@ -982,10 +1011,26 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         if (_hostVisible == visible) return;
         _hostVisible = visible;
+        ApplyEffectiveVisibility();
+    }
+
+    /// <summary>托盘菜单"隐藏悬浮窗/显示悬浮窗"（仅影响本进程窗口，不改变插件设置）。</summary>
+    void SetTrayHidden(bool hidden)
+    {
+        if (_trayHidden == hidden) return;
+        _trayHidden = hidden;
+        ApplyEffectiveVisibility();
+    }
+
+    /// <summary>最终可见性 = 宿主隐藏规则判定 && 未被托盘手动隐藏。</summary>
+    bool EffectiveVisible => _hostVisible && !_trayHidden;
+
+    void ApplyEffectiveVisibility()
+    {
         if (!_firstDataReceived) return;
         try
         {
-            if (visible)
+            if (EffectiveVisible)
             {
                 // 入场：窗口先以"完全移出 + 透明"状态显示，再滑入 + 淡入
                 if (!StartHideShow(false))
@@ -1017,7 +1062,7 @@ internal sealed class FloatScheduleChildWindow : Window
     void ResumeGlassSampling()
     {
         _glassSampleAllowed = true;
-        if (_snap.Material != 3 || !_hostVisible || !IsVisible) return;
+        if (_snap.Material != 3 || !EffectiveVisible || !IsVisible) return;
         // 【作废旧帧】隐藏期间卡片尺寸/位置可能都变过，恢复显示前那一帧折射内容不再可信（放大 / 错位 / 黑块）。
         //   先作废并立刻换回近似玻璃层，等第一帧新采样提交后由"内容有/无翻转"机制自动重套满血折射。
         _glass.InvalidateContent();
@@ -1814,7 +1859,7 @@ internal sealed class FloatScheduleChildWindow : Window
             _hideAnimBasePos = _jellySizing ? _jellyAnchorPx : Position;
             ApplyWindowLayer();
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
-            if (_snap.Material == 3 && _hostVisible) _ = RefreshGlassBackdropAsync();
+            if (_snap.Material == 3 && EffectiveVisible) _ = RefreshGlassBackdropAsync();
             // 【修复：从贴边隐藏态拖出后位置不落库】拖动是用户明确的位置意图，必须先清掉"隐藏/动画"标记再上报：
             //  否则 ReportPosition 会因 _edgeHiddenAv 直接返回 → 新位置不落库 → 下次重启窗口跳回旧位置
             //  （用户所见"位置被重置"）。清标记后 ScheduleEdgeEval 会按松手位置重新判定贴边/不贴边。
@@ -1999,7 +2044,7 @@ internal sealed class FloatScheduleChildWindow : Window
         // 形变中（松手回弹）每帧位置都带中心补偿偏移：既不是用户位置，也不能拿去评估贴边
         if (_jellySizing) return;
         // 过渡动画驱动的位置变化不上报：动画期间窗口会滑到屏幕顶端之外，上报会被插件当成用户位置持久化
-        if (_hostVisible && IsVisible && !_edgeAnimating && !_edgeHiddenAv && !_hideAnimActive)
+        if (EffectiveVisible && IsVisible && !_edgeAnimating && !_edgeHiddenAv && !_hideAnimActive)
             ReportPosition();
         ScheduleEdgeEval();
     }

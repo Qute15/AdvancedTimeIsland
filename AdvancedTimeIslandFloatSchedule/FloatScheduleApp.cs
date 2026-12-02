@@ -50,7 +50,19 @@ internal class FloatScheduleApp : Application
     public void EnsureTrayIcon()
     {
         if (Interlocked.Exchange(ref _trayIconStarted, 1) != 0) return;
-        FloatScheduleTrayIcon.Show(() => MainWindow?.RequestExitByUser());
+        FloatScheduleTrayIcon.Show(new FloatScheduleTrayActions
+        {
+            OpenSettings = () => MainWindow?.RequestOpenSettings(),
+            OpenAdvancedSettings = () => MainWindow?.RequestOpenAdvancedSettings(),
+            SetLayerTopmost = () => MainWindow?.RequestSetLayerTopmost(),
+            SetLayerBottom = () => MainWindow?.RequestSetLayerBottom(),
+            ToggleHidden = () => MainWindow?.ToggleTrayHidden(),
+            ResetWindow = () => MainWindow?.RequestResetWindow(),
+            Restart = () => MainWindow?.RequestRestart(),
+            ExitToBuiltIn = () => MainWindow?.RequestExitByUser(),
+            IsTopmost = () => MainWindow?.IsTopmost ?? false,
+            IsHidden = () => MainWindow?.IsTrayHidden ?? false,
+        });
     }
 
     /// <summary>管道当前是否连接（看门狗误报守卫：连接中 = 宿主必然存活）。</summary>

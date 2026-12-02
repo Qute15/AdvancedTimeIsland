@@ -196,6 +196,8 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
     public event Action? StatusChanged;
     /// <summary>用户在子进程托盘图标点了"退出"（上层据此关闭悬浮时间表相关设置）。</summary>
     public event Action? ExitRequestedByUser;
+    /// <summary>子进程托盘菜单命令（动作名见 FloatScheduleTrayCommand；上层据此打开设置页/切层级/复位/重启）。</summary>
+    public event Action<string>? CommandRequested;
 
     public FloatScheduleHostProcessService(PluginSettings settings, ILogger<FloatScheduleHostProcessService> logger)
     {
@@ -1326,6 +1328,15 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
                 _stopRequested = true;
                 try { ExitRequestedByUser?.Invoke(); }
                 catch (Exception ex) { _logger.LogDebug(ex, "ExitRequestedByUser 回调异常（忽略）"); }
+                break;
+            case FloatScheduleIpcMsgType.Command:
+                var command = FloatScheduleIpc.Deserialize<FloatScheduleCommandPayload>(data);
+                if (!string.IsNullOrEmpty(command?.Action))
+                {
+                    _logger.LogInformation("FloatSchedule 子进程托盘命令: {Action}", command.Action);
+                    try { CommandRequested?.Invoke(command.Action!); }
+                    catch (Exception ex) { _logger.LogDebug(ex, "CommandRequested 回调异常（忽略）"); }
+                }
                 break;
         }
     }

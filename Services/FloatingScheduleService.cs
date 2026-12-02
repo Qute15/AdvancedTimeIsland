@@ -859,6 +859,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _hostProcess.SizeReported += OnIndependentSizeReportedAv;
             _hostProcess.StatusChanged += OnIndependentStatusChangedAv;
             _hostProcess.ExitRequestedByUser += OnIndependentExitRequestedAv;
+            _hostProcess.CommandRequested += OnIndependentCommandRequestedAv;
         }
     }
 
@@ -882,6 +883,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _hostProcess.SizeReported -= OnIndependentSizeReportedAv;
                 _hostProcess.StatusChanged -= OnIndependentStatusChangedAv;
                 _hostProcess.ExitRequestedByUser -= OnIndependentExitRequestedAv;
+                _hostProcess.CommandRequested -= OnIndependentCommandRequestedAv;
             }
         }
         catch { }
@@ -2874,6 +2876,40 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 if (_settings.FloatingScheduleIndependentProcess) _settings.FloatingScheduleIndependentProcess = false;
             }
             catch (Exception ex) { _logger.LogDebug(ex, "OnIndependentExitRequestedAv 异常（忽略）"); }
+        });
+    }
+
+    /// <summary>子进程托盘菜单命令：全部在插件进程执行（设置持久化 / 页面导航 / 子进程管理都在这边）。
+    /// 子进程只发动作名，不自行改设置，避免两侧状态分叉。</summary>
+    private void OnIndependentCommandRequestedAv(string action)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                switch (action)
+                {
+                    case FloatScheduleTrayCommand.OpenSettings:
+                        FluentAvaloniaCompatibilityHelper.NavigateToSettingsPage(null, "AdvancedTimeIslandFloatingSchedule");
+                        break;
+                    case FloatScheduleTrayCommand.OpenAdvancedSettings:
+                        Views.Settings.FloatingScheduleAdvancedAppearanceWindow.ShowWindow(_settings, null);
+                        break;
+                    case FloatScheduleTrayCommand.SetLayerTopmost:
+                        _settings.FloatingScheduleWindowLayer = FloatingScheduleWindowLayer.Topmost;
+                        break;
+                    case FloatScheduleTrayCommand.SetLayerBottom:
+                        _settings.FloatingScheduleWindowLayer = FloatingScheduleWindowLayer.Bottom;
+                        break;
+                    case FloatScheduleTrayCommand.ResetWindow:
+                        ResetWindowPositionToDefault();
+                        break;
+                    case FloatScheduleTrayCommand.Restart:
+                        if (_hostProcess != null) _ = _hostProcess.RestartChildAsync();
+                        break;
+                }
+            }
+            catch (Exception ex) { _logger.LogDebug(ex, "OnIndependentCommandRequestedAv 异常（忽略）"); }
         });
     }
 

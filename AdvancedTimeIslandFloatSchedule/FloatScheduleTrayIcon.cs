@@ -20,6 +20,22 @@ using System.Threading;
 
 namespace AdvancedTimeIsland.FloatScheduleChild;
 
+/// <summary>托盘菜单动作集合（由子进程窗口提供实现）。
+/// 菜单打开时会被查询 <see cref="IsTopmost"/> / <see cref="IsHidden"/> 以绘制勾选态与"隐藏/显示"文案。</summary>
+internal sealed class FloatScheduleTrayActions
+{
+    public Action? OpenSettings { get; init; }
+    public Action? OpenAdvancedSettings { get; init; }
+    public Action? SetLayerTopmost { get; init; }
+    public Action? SetLayerBottom { get; init; }
+    public Action? ToggleHidden { get; init; }
+    public Action? ResetWindow { get; init; }
+    public Action? Restart { get; init; }
+    public Action? ExitToBuiltIn { get; init; }
+    public Func<bool>? IsTopmost { get; init; }
+    public Func<bool>? IsHidden { get; init; }
+}
+
 internal static class FloatScheduleTrayIcon
 {
     private const int WM_APP = 0x8000;
@@ -35,23 +51,35 @@ internal static class FloatScheduleTrayIcon
     private const int NIF_TIP = 0x00000004;
 
     private const int MF_STRING = 0x00000000;
+    private const int MF_POPUP = 0x00000010;
+    private const int MF_SEPARATOR = 0x00000800;
+    private const int MF_CHECKED = 0x00000008;
+    private const int MF_UNCHECKED = 0x00000000;
     private const int TPM_RETURNCMD = 0x0100;
     private const int TPM_RIGHTBUTTON = 0x0002;
 
-    private const int CmdExit = 1;
+    private const int CmdOpenSettings = 1;
+    private const int CmdOpenAdvancedSettings = 2;
+    private const int CmdLayerTopmost = 3;
+    private const int CmdLayerBottom = 4;
+    private const int CmdToggleHidden = 5;
+    private const int CmdResetWindow = 6;
+    private const int CmdRestart = 7;
+    private const int CmdExitToBuiltIn = 8;
+
     private const uint NID_TIP_LENGTH = 128;
     private const string WindowClassName = "AdvancedTimeIslandFloatScheduleTrayWnd";
     private const string ToolTip = "AdvancedTimeIsland 悬浮课表";
 
-    private static Action? _onExit;
+    private static FloatScheduleTrayActions _actions = new();
     private static WndProcDelegate? _wndProcKeepAlive;   // 保持委托引用，防止 GC 回收导致回调失效
     private static int _started;
 
-    /// <summary>启动托盘图标（幂等）。onExit 在用户选择菜单"退出"时于托盘线程上回调。</summary>
-    public static void Show(Action onExit)
+    /// <summary>启动托盘图标（幂等）。actions 的各回调在用户点选菜单时于托盘线程上执行。</summary>
+    public static void Show(FloatScheduleTrayActions actions)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0) return;
-        _onExit = onExit;
+        _actions = actions;
         var t = new Thread(ThreadProc)
         {
             IsBackground = true,
@@ -149,17 +177,42 @@ internal static class FloatScheduleTrayIcon
         if (menu == IntPtr.Zero) return;
         try
         {
-            // 菜单文案说明"退出"的语义：退出的只是这个独立进程，悬浮课表会由插件回退渲染继续显示。
-            AppendMenu(menu, MF_STRING, (UIntPtr)CmdExit, "退出");
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenSettings, "打开悬浮窗设置");
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenAdvancedSettings, "打开悬浮窗高级设置");
+            AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, string.Empty);
+
+            // 层级子菜单：当前层级打勾（置顶/置底互斥）
+            var layerMenu = CreatePopupMenu();
+            if (layerMenu != IntPtr.Zero)
+            {
+                bool topmost = _actions.IsTopmost?.Invoke() ?? false;
+                AppendMenu(layerMenu, MF_STRING | (topmost ? MF_CHECKED : MF_UNCHECKED), (UIntPtr)CmdLayerTopmost, "置顶");
+                AppendMenu(layerMenu, MF_STRING | (topmost ? MF_UNCHECKED : MF_CHECKED), (UIntPtr)CmdLayerBottom, "置底");
+                AppendMenu(menu, MF_POPUP | MF_STRING, (UIntPtr)layerMenu.ToInt64(), "层级");
+            }
+            AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, string.Empty);
+
+            bool hidden = _actions.IsHidden?.Invoke() ?? false;
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdToggleHidden, hidden ? "显示悬浮窗" : "隐藏悬浮窗");
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdResetWindow, "复位窗口");
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdRestart, "重启");
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdExitToBuiltIn, "退出至内置悬浮窗");
+
             if (!GetCursorPos(out var pt)) return;
             // 经典 Win32 要求：TrackPopupMenu 之前必须把宿主窗口设为前台，
             // 否则菜单不会在点击别处时消失（表现为"菜单卡在屏幕上"）。
             SetForegroundWindow(hWnd);
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.X, pt.Y, 0, hWnd, IntPtr.Zero);
-            if (cmd == CmdExit)
+            switch (cmd)
             {
-                var cb = _onExit;
-                if (cb != null) { try { cb(); } catch { } }
+                case CmdOpenSettings: _actions.OpenSettings?.Invoke(); break;
+                case CmdOpenAdvancedSettings: _actions.OpenAdvancedSettings?.Invoke(); break;
+                case CmdLayerTopmost: _actions.SetLayerTopmost?.Invoke(); break;
+                case CmdLayerBottom: _actions.SetLayerBottom?.Invoke(); break;
+                case CmdToggleHidden: _actions.ToggleHidden?.Invoke(); break;
+                case CmdResetWindow: _actions.ResetWindow?.Invoke(); break;
+                case CmdRestart: _actions.Restart?.Invoke(); break;
+                case CmdExitToBuiltIn: _actions.ExitToBuiltIn?.Invoke(); break;
             }
         }
         finally
