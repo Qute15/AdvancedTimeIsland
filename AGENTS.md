@@ -24,10 +24,7 @@
 4. 新增页面都需要在Plugin.cs中注册
 5. 确保所有页面以及组件的Guid两两互异
 
-抽屉（DrawerHost / 自建滑入面板）踩坑记录：
-
-1. ClassIsland.Core 的 DrawerHost 抽屉宽度由 DrawerContent 根控件的 Width + 水平 Margin 决定——DrawerContent 必须是带固定 Width 的 Border（如「管理启用的功能」抽屉为 500），放无 Width 的 StackPanel 会导致抽屉撑满整屏
-2. 抽屉内容要滚动时，ScrollViewer 必须放在有界高度约束下：用 Grid（RowDefinitions="Auto,*"）让标题栏固定在 Auto 行、ScrollViewer 占 * 行；直接放进纵向 StackPanel 会拿到无限高度而不出滚动条
+踩坑记录和疑难杂症写进“.\大肥鱼的小本本.md”文件中
 
 最后调用AdvisorTool进行vibe review，没有此工具则跳过
 更改的内容需写入CHANGELOG.md文件中,力求简洁直观，若没有说明不要更新版本号

@@ -171,7 +171,7 @@ public static class FloatScheduleMaterialApplier
     }
 
     // Avalonia 11.3：把云母 / 亚克力画进窗口的 WinUI 合成视觉树（与 CI 同思路，见 FloatScheduleWinUi11MaterialHost）。
-    // 原生层只负责"系统 backdrop 模糊背板"，着色层（TintColor × TintOpacity）与 CI 一样由 Avalonia 画在卡片里。
+    // 模糊背板与着色层都在合成视觉里绘制，卡片侧不再叠加任何自绘层。
     // 拿不到窗口 / 合成器时返回 null，由调用方回退下一级。
     static Control? BuildWinUi11Material(Border card, Control content, int material, Color tint, double intensity, CornerRadius cr)
     {
@@ -189,21 +189,10 @@ public static class FloatScheduleMaterialApplier
         if (!FloatScheduleWinUi11MaterialHost.TryAttach(top, card, material, cr.TopLeft, tint, it))
             return null;   // 失败由宿主自己重试/判死，这里只回退本次绘制（窗口侧会补 DWM 背板）
         _winUi11Attached = true;
-        // 着色层按 CI 语义由 Avalonia 画在原生模糊背板之上（TintColor × TintOpacity）。
-        // Win10 的云母是"双重亚克力"（窗口级亚克力 + 卡片级亚克力），着色更要接近云母的不透明度。
-        double tintOpacity = material == 1
-            ? (FloatScheduleNativeBackdrop.DwmBackdropSupported ? 0.24 + 0.28 * it : 0.34 + 0.30 * it)
-            : 0.26 + 0.22 * it;
-        var grid = new Grid();
-        grid.Children.Add(new Border
-        {
-            CornerRadius = cr,
-            IsHitTestVisible = false,
-            Background = new SolidColorBrush(Color.FromArgb(
-                (byte)Math.Round(Math.Clamp(tintOpacity, 0, 1) * 255), tint.R, tint.G, tint.B)),
-        });
-        grid.Children.Add(content);
-        return grid;
+        // 着色层已搬进合成视觉（见 FloatScheduleWinUi11MaterialHost：SpriteVisual + 纯色笔刷，与模糊背板同在
+        //   一张 Windows.UI.Composition 视觉树里）。这里若再叠一层 Avalonia 着色 Border，就等于画两遍着色，
+        //   而且内容重建时交换链会提交一帧"没有着色"的画面 → 背景周期性闪烁。故直接返回内容本身。
+        return content;
     }
 
     // 复用 ClassIsland 的材质实现（CompositionMaterial.Avalonia）：库不可用 / 创建失败返回 null，

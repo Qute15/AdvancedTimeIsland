@@ -16,6 +16,7 @@
         <OutputType>WinExe</OutputType>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <AssemblyName>AdvancedTimeIslandFloatSchedule</AssemblyName>
         <RootNamespace>AdvancedTimeIsland.FloatScheduleChild</RootNamespace>
         <ApplicationManifest>app.manifest</ApplicationManifest>

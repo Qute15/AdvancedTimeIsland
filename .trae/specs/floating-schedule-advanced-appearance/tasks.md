@@ -184,3 +184,14 @@
   - `rule` TR-9.1: Build-Package 全 success；cipx 内含双 TFM 匹配 exe
   - `rule` TR-9.2: vibe review actionable 清零
   - `rubric` TR-9.3: 交付说明完整（默认值变化/破坏性点/双模式限制）；1-5；>=4
+
+## Task 10:【遗留】悬浮窗背景周期性闪动
+- **Status**: `blocked`
+- **Blocked By**: 静态分析已到极限，需在真机（ClassIsland 2.0 / Avalonia 11.3）上取合成视觉树实时状态才能继续定位。
+- **Priority**: high
+- **Depends On**: None
+- **详见**: [大肥鱼的小本本.md](../../../大肥鱼的小本本.md) →「疑难杂症：悬浮窗背景周期性闪动（未解决）」（现象 / 已排除原因 / 11.3 互操作坐标 / 下一步定位 / 验证判据）
+- **Test Requirements**:
+  - `rule` TR-10.1: 连续运行 ≥10 分钟、悬浮窗内容每隔 ≤1s 刷新一次，背景不出现可见闪动（录屏逐帧走查）
+  - `rule` TR-10.2: 材质切换（云母 ↔ 亚克力 ↔ 半透明）各 20 次不闪、不残留、不失活
+

@@ -31,6 +31,8 @@ internal sealed class FloatScheduleChildWindow : Window
     Border _card;
     FloatScheduleProgressRefs? _refs;
     FloatScheduleRenderModel? _lastModel;
+    // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口透明级别（重复调用会让系统重新合成 → 可见闪烁）
+    (IntPtr, int, bool, bool, uint, double, double)? _backdropSig;
     FloatScheduleWindowSettings _snap = new();
     bool _initialPositionApplied;
     bool _hostVisible = true;          // 插件 HideMode 判定结果（false=被要求隐藏）
@@ -943,10 +945,17 @@ internal sealed class FloatScheduleChildWindow : Window
             // 【原生系统材质背板】句柄为 0（尚未 Show）时先按原生背板预留透明级别（避免 Avalonia 先画一层模糊层），
             // Show 后由 OnOpened 重放一次；若届时系统 API 仍不可用则回退 Avalonia 自带透明级别。
             var hwnd = Hwnd;
+            bool materialPath = sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
+                && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending);
+            // 【幂等】重绘很频繁，但 DWM 背板 / 窗口着色 API 与 TransparencyLevelHint 每次设置都会触发系统重新合成
+            //   （表现为固定周期闪烁）→ 输入未变直接跳过。
+            var sig = (hwnd, mode, _snap.DarkTheme, materialPath, materialPath ? 0u : _snap.TintArgb,
+                Math.Round(_snap.MaterialIntensity, 3), Math.Round(_snap.CornerRadius, 3));
+            if (_backdropSig == sig) return;
+            _backdropSig = sig;
             // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
             //   该库自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入合成笔刷，不能再叠 DWM 系统背板 / 窗口级亚克力。
-            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
-                && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending))
+            if (materialPath)
             {
                 FloatScheduleNativeBackdrop.Apply(hwnd, 0, _snap.DarkTheme, 0, 0, 0);   // 清掉上一次残留的系统背板
                 TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };

@@ -1,4 +1,4 @@
-using System;
+﻿﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -170,6 +170,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private Border? _containerBorder;
     // 高级外观：窗口透明级别最近一次应用的模式（-1=未应用；避免重复设置触发平台调用）
     private int _lastTransparencyModeAv = -1;
+    // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口着色（重复调用会让系统重新合成 → 可见闪烁）
+    private (IntPtr Hwnd, int Mode, bool Dark, bool MaterialPath, uint Tint, double Intensity, double Corner,
+        bool ClickThrough, bool PreventCapture, int Layer)? _backdropSignatureAv;
     // 高级外观：FPS 角标文本引用（每次 Build 后刷新；UpdateProgress 500ms tick 写值）
     private Avalonia.Controls.TextBlock? _currentFpsTextAv;
     private double _fpsRenderAv, _fpsNoWaitAv;
@@ -917,7 +920,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
                             _lessonsService = lessonsSvc;
                             _profileService = profileSvc;
                             _logger.LogInformation("FloatingScheduleService: LessonsService & ProfileService 获取成功");
-                            await WaitForHostMainWindowAsync(ct).ConfigureAwait(false);
                             StartInternal();
                             return;
                         }
@@ -940,7 +942,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
                                 _lessonsService = lessonsAny;
                                 _profileService = profileAny;
                                 _logger.LogInformation("FloatingScheduleService: ILessonsService & IProfileService 公开接口获取成功");
-                                await WaitForHostMainWindowAsync(ct).ConfigureAwait(false);
                                 StartInternal();
                                 return;
                             }
@@ -961,39 +962,19 @@ public class FloatingScheduleService : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// 等宿主主窗口创建完成（排除 SplashWindow），最多 5s；超时则照常启动，保证悬浮窗最终出现。
-    /// 目的是把悬浮窗建窗/刷新从宿主启动收尾的关键路径上挪到主界面就绪之后。
+    /// 等宿主主窗口创建完成（排除 SplashWindow），最多 5s。
+    /// 【注意】启动主链路**不调用**它：等待宿主主界面会把悬浮窗推迟到宿主启动收尾之后才出现
+    /// （用户反馈"时间表在宿主初始化后才启动"，而此前是宿主初始化完之前就已启动完成）。
     /// </summary>
-    private static async Task WaitForHostMainWindowAsync(CancellationToken ct)
-    {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
-        {
-            try
-            {
-                var ready = await Dispatcher.UIThread.InvokeAsync(() =>
-                {
-                    var w = AdvancedTimeIsland.Plugin.ResolveHostMainWindow();
-                    // 排除启动画面；其余窗口视为宿主主界面（不同 ClassIsland 版本窗口类型名可能不同）
-                    return w != null && !w.GetType().Name.Contains("Splash", StringComparison.OrdinalIgnoreCase);
-                });
-                if (ready) return;
-            }
-            catch (OperationCanceledException) { return; }
-            catch { /* 主窗口尚未创建：继续等待 */ }
-
-            try { await Task.Delay(100, ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
-        }
-    }
 
     private void StartInternal()
     {
         // 所有 UI 相关操作必须切到 UI 线程（TryStartWithRetryAsync 运行在后台线程）。
         // 修复：当 EnableFloatingSchedule=true 插件初始化后悬浮窗不显示、直到重新 toggle 开关才出现的问题——
         // 原因为在非 UI 线程直接 new Window/Show，会导致操作静默失败（无可见窗口，未抛 catch 外）或窗口未真正激活显示。
-        // 【启动速度】降到 Background 优先级：让宿主主界面首帧/主题应用先完成，避免悬浮窗建窗与
-        //   RefreshSchedule 的控件构建抢在宿主启动收尾之前占用 UI 线程。
+        // 【启动时机】默认（Normal）优先级立即投递：服务一就绪就建窗，悬浮窗在宿主启动收尾之前就能出现。
+        //  曾降到 Background 并等宿主主窗口创建完（WaitForHostMainWindowAsync），结果悬浮窗要等宿主
+        //  初始化全部结束才出现，用户感知为"时间表在宿主初始化后才启动"，已回退。
         Dispatcher.UIThread.Post(() =>
         {
             if (_settings == null) return;
@@ -1018,7 +999,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 // 【随机窗口名】按设置启动 1s 增强随机定时器（EnsureWindow 已应用初始标题）
                 StartOrStopRandomTitleTimerAv();
             }
-        }, DispatcherPriority.Background);
+        });
     }
 
     // ===================== 窗口管理 =====================
@@ -1059,7 +1040,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _fpsTickSubAv?.Dispose();
         _fpsTickSubAv = null;
         _currentFpsTextAv = null;
-        _lastTransparencyModeAv = -1;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
+        _lastTransparencyModeAv = -1;
+        _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
         _windowBackdropCornerRadiusAv = -1;   // 窗口销毁 → 背板裁剪半径需在重建时重新应用
         _containerBorder = null;
         _currentProgressIndicator = null;
@@ -1639,6 +1621,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (FloatScheduleMaterialApplier.SupportsSystemBackdrop(ResolveMaterialAv()))
             ApplyWin32BackdropCornerRadiusAv(_settings.FloatingScheduleCornerRadius);
         _windowBackdropCornerRadiusAv = _settings.FloatingScheduleCornerRadius;
+        _backdropSignatureAv = null;   // 新窗口 → 背板幂等签名失效，首次应用必须真的调用系统 API
         _window = new Window
         {
             Title = "AdvancedTimeIsland FloatingSchedule",
@@ -2826,7 +2809,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _fpsTickSubAv?.Dispose();
         _fpsTickSubAv = null;
         _currentFpsTextAv = null;
-        _lastTransparencyModeAv = -1;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
+        _lastTransparencyModeAv = -1;
+        _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
         _windowBackdropCornerRadiusAv = -1;   // 窗口销毁 → 背板裁剪半径需在重建时重新应用
         _containerBorder = null;
             _rootContent = null;
@@ -5837,11 +5821,22 @@ public class FloatingScheduleService : IHostedService, IDisposable
             // 扩展样式随材质联动：DWM 系统背板要求移除 WS_EX_LAYERED（分层窗口不绘制系统背板）。
             ApplyExStylesAv();
             var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            // 【幂等】重绘很频繁（进度刷新 / 周期数据推送），但 DWM 背板与窗口着色 API 每次调用都会让系统重新合成，
+            //   表现为固定周期闪烁。这里把"影响背板的全部输入"做成签名，未变化就直接跳过。
+            bool materialPath = sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
+                && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending);
+            var signature = (hwnd, mode, dark, materialPath,
+                materialPath ? 0u : ResolveMaterialTintArgbAv(),
+                Math.Round(_settings.FloatingScheduleMaterialIntensity, 3),
+                Math.Round(Math.Clamp(_settings.FloatingScheduleCornerRadius, 0, 10), 3),
+                _settings.FloatingScheduleClickThrough, _settings.FloatingSchedulePreventCapture,
+                (int)_settings.FloatingScheduleWindowLayer);
+            if (_backdropSignatureAv == signature) return;
+            _backdropSignatureAv = signature;
             // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
             //   该库在 Win11 自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入 Windows.UI.Composition 合成笔刷，
             //   因此这里不能再叠 DWM 系统背板 / 窗口级亚克力（会变成两层模糊发灰），窗口保持纯 Transparent。
-            if (sysBackdrop && FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(mode)
-                && (FloatScheduleMaterialApplier.MaterialAttached || FloatScheduleMaterialApplier.StartupMaterialPending))
+            if (materialPath)
             {
                 FloatScheduleNativeBackdrop.Apply(hwnd, 0, dark, 0, 0, 0);   // 清掉上一次可能残留的系统背板
                 if (_lastTransparencyModeAv == 0) return;
