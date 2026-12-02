@@ -149,7 +149,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Message",
             FloatScheduleMaterialApplier.MicaSupported
                 ? "部分高级材质仍在完善中，遇到问题欢迎提出 issue"
-                : "部分高级材质仍在完善中，遇到问题欢迎提出 issue。当前系统没有云母（Windows 11 专属），云母将以双重亚克力呈现（窗口级系统亚克力 + 卡片级系统亚克力，不新增自定义层）");
+                : "部分高级材质仍在完善中，遇到问题欢迎提出 issue。当前是 Windows 10，原生云母为 Windows 11 专属；为避免系统材质背板盖掉桌面壁纸，云母 / 亚克力会以抓取到的桌面画面（仅壁纸与图标）加模糊、着色近似呈现，背景只在主屏生效（Issue #14）");
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "IsOpen", true);
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "IsClosable", true);
         FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(devWarn, "Margin", new Thickness(12, 12, 12, 10));

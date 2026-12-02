@@ -190,6 +190,8 @@ public sealed class FloatScheduleGlassBackdrop
         // GDI 抓屏前确保自身已排除出捕获：BitBlt 抓到的就是"自己正下方的合成画面"。
         // 【必须在 _lock 之外】首次设置排除后要等 DWM 合成一帧，持锁会把 UI 线程的 Commit 卡住。
         // 远程会话同样排除：不排除会把自己（含上一帧玻璃内容）一起抓进来，形成自我递归。
+        // 【仅液态玻璃折射需要】这条路径抓整屏（含下方窗口），必须排除自身；桌面层捕获抓的是
+        //   Progman 自身、不需要排除——若云母/亚克力也常驻排除，截图/录屏里悬浮窗会消失。
         EnsureCaptureExclusion(hwnd);
 
         lock (_lock)
@@ -242,6 +244,57 @@ public sealed class FloatScheduleGlassBackdrop
                 return true;
         }
     }
+
+    /// <summary>
+    /// 【后台线程】Win10 云母/亚克力近似：抓卡片当前所在区域的"桌面层"（壁纸 + 图标，不含应用窗口），
+    /// 不做折射——模糊与着色由卡片层现有的 BuildMica/BuildAcrylic 画刷链路完成。
+    /// 抓的是 Progman 自身，不设置 WDA_EXCLUDEFROMCAPTURE（截图/录屏仍能看到悬浮窗）。
+    /// 桌面层有 1.5s 缓存、失败退避与副屏策略（见 FloatScheduleScreenCapture），此处只负责取卡片区域。
+    /// </summary>
+    public bool CaptureDesktop(IntPtr hwnd, int w, int h)
+    {
+        // 与折射路径一致：以窗口矩形真实尺寸为准，绝不"尺寸不一致就拒帧"（那会形成永久死循环）。
+        if (!FloatScheduleScreenCapture.TryGetWindowSize(hwnd, out int rectW, out int rectH))
+        {
+            LastRejectReason = "取窗口矩形失败（句柄可能已失效）";
+            return false;
+        }
+        w = rectW; h = rectH;
+        if (w < 4 || h < 4) { LastRejectReason = $"窗口尺寸过小 {w}x{h}"; return false; }
+        if (!FloatScheduleScreenCapture.TryGetWindowOrigin(hwnd, out int ox, out int oy))
+        {
+            LastRejectReason = "取窗口原点失败";
+            return false;
+        }
+        // 桌面层仅主屏生效：副屏 / 越界由缓存层返回 false，调用方回退着色膜（不回退整屏 BitBlt）。
+
+        lock (_lock)
+        {
+            _w = w; _h = h;
+            if (_src == null || _srcW != w || _srcH != h)
+            {
+                _src = new byte[w * h * 4];
+                _srcW = w; _srcH = h;
+            }
+            if (_dst == null || _dstW != w || _dstH != h)
+            {
+                _dst = new byte[w * h * 4];
+                _dstW = w; _dstH = h;
+            }
+            bool capOk;
+            lock (_captureLock)
+                capOk = FloatScheduleScreenCapture.TryCaptureDesktopRegion(ox, oy, w, h, _src!);
+            if (!capOk) { LastRejectReason = "桌面层捕获失败（副屏 / 失败退避）"; return false; }
+            // 桌面层不折射：壁纸+图标直接作为背景位图；模糊由卡片层 BlurEffect 完成。
+            // 这里不做全黑帧自愈——深色壁纸会被误判（全黑判定仅适用于整屏 BitBlt 折射路径）。
+            Buffer.BlockCopy(_src!, 0, _dst!, 0, w * h * 4);
+            _dirty = true;
+            return true;
+        }
+    }
+
+    /// <summary>释放桌面层缓存（切走云母/亚克力、窗口销毁时调用，避免 4K 桌面 ~33MB 常驻）。</summary>
+    public void ResetDesktopCache() => FloatScheduleScreenCapture.ResetDesktopCache();
 
     // 判断抓到的帧是否几乎全黑（自身被排除出捕获时，屏幕采集会把窗口区域返回为纯黑）。
     static bool IsNearlyAllBlack(byte[] bgra, int w, int h)

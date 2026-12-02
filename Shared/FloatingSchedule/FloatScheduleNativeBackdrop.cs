@@ -25,21 +25,19 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 /// </summary>
 public static class FloatScheduleNativeBackdrop
 {
-    /// <summary>未应用（调用方回退到 Avalonia 自带透明级别）。</summary>
+    /// <summary>未应用（调用方回退到 Avalonia 自带透明级别 / 桌面层捕获画刷链路）。</summary>
     public const int ResultNone = 0;
     /// <summary>已应用 Win11 DWM 系统背板。</summary>
     public const int ResultDwm = 1;
-    /// <summary>已应用 Win10 窗口级亚克力（SetWindowCompositionAttribute）。</summary>
-    public const int ResultAccent = 2;
 
-    /// <summary>系统是否提供 DWM 系统背板（云母 / 桌面亚克力，仅 Win11）。</summary>
+    /// <summary>
+    /// 系统是否提供 DWM 系统背板（云母 / 桌面亚克力，仅 Win11 build ≥ 22000）。
+    /// 【唯一能力真相源】MicaSupported / ResolveOsMaterial / NeedsDesktopCapture 均复用此处。
+    /// </summary>
     public static bool DwmBackdropSupported => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
 
-    /// <summary>系统是否支持窗口级亚克力着色策略（Win10 1803+）。</summary>
-    public static bool AccentAcrylicSupported => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17134);
-
-    /// <summary>当前系统是否具备任一原生材质背板能力（DWM 系统背板 / 窗口级亚克力）。</summary>
-    public static bool SupportsThisSystem => DwmBackdropSupported || AccentAcrylicSupported;
+    /// <summary>当前系统是否具备原生材质背板能力（= DWM 系统背板；Win10 的窗口级亚克力已弃用）。</summary>
+    public static bool SupportsThisSystem => DwmBackdropSupported;
 
     // ===== DWM 属性 / 取值 =====
     const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -55,11 +53,6 @@ public static class FloatScheduleNativeBackdrop
     const int DWMWCP_ROUND = 2;
     const int DWMWCP_ROUNDSMALL = 3;
 
-    // ===== Win10 窗口着色属性 =====
-    const int WCA_ACCENT_POLICY = 19;
-    const int ACCENT_DISABLED = 0;
-    const int ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
-
     /// <summary>
     /// 开启 / 关闭 DWMWA_USE_HOSTBACKDROPBRUSH（Win11）。
     /// 合成材质宿主使用 host backdrop 笔刷时必须开启，否则笔刷只会采到窗口自身内容而不是桌面（与
@@ -72,28 +65,8 @@ public static class FloatScheduleNativeBackdrop
         DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, ref value, sizeof(int));
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct AccentPolicy
-    {
-        public int AccentState;
-        public int AccentFlags;
-        public uint GradientColor;
-        public int AnimationId;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct WindowCompositionAttributeData
-    {
-        public int Attribute;
-        public IntPtr Data;
-        public IntPtr SizeOfData;
-    }
-
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
-
-    [DllImport("user32.dll")]
-    static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
 
     /// <summary>
     /// 应用系统材质背板。
@@ -102,12 +75,15 @@ public static class FloatScheduleNativeBackdrop
     /// cornerRadius：卡片 DIP 圆角（Win11 映射到系统圆角档位）。
     /// 返回 <see cref="ResultNone"/> 时调用方应回退到 Avalonia 自带的透明级别。
     /// </summary>
+    // 【保留"申请系统背板"的原始语义】本方法只负责"向系统申请材质背板"，不含策略判断：
+    //   Win11 → DWM 系统背板；Win10 → 无系统背板能力，返回 ResultNone。
+    //   "Win10 改走桌面层捕获"的策略由调用侧用 NeedsDesktopCapture 判定并短路（见主服务 / 子进程），
+    //   不把策略下沉到这层 API 封装里。
     public static int Apply(IntPtr hwnd, int material, bool dark, uint tintArgb, double intensity, double cornerRadius)
     {
         if (hwnd == IntPtr.Zero || !OperatingSystem.IsWindows()) return ResultNone;
         if (DwmBackdropSupported) return ApplyDwm(hwnd, material, dark, cornerRadius);
-        if (AccentAcrylicSupported) return ApplyAccent(hwnd, material, tintArgb, intensity);
-        return ResultNone;
+        return ResultNone;   // Win10：无 DWM 系统背板；调用侧应已走 NeedsDesktopCapture 分支
     }
 
     // Win11：DWM 系统背板。云母=DWM Mica，亚克力=DWM 桌面亚克力，同一次调用顺带设置深浅主题与圆角。
@@ -137,37 +113,4 @@ public static class FloatScheduleNativeBackdrop
         return ResultDwm;
     }
 
-    // Win10：窗口级亚克力（桌面模糊 + 着色）。云母取更高不透明度，配合卡片级系统亚克力构成"双层亚克力"。
-    static int ApplyAccent(IntPtr hwnd, int material, uint tintArgb, double intensity)
-    {
-        if (material != 1 && material != 2)
-        {
-            SetAccent(hwnd, ACCENT_DISABLED, 0);
-            return ResultAccent;
-        }
-
-        double it = Math.Clamp(intensity, 0, 1);
-        double alpha = material == 1 ? 0.84 + 0.12 * it : 0.58 + 0.20 * it;
-        byte a = (byte)Math.Round(Math.Clamp(alpha, 0, 1) * 255);
-        byte r = (byte)((tintArgb >> 16) & 0xFF);
-        byte g = (byte)((tintArgb >> 8) & 0xFF);
-        byte b = (byte)(tintArgb & 0xFF);
-        uint gradient = ((uint)a << 24) | ((uint)b << 16) | ((uint)g << 8) | r;   // ABGR
-        SetAccent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, gradient);
-        return ResultAccent;
-    }
-
-    static void SetAccent(IntPtr hwnd, int state, uint gradient)
-    {
-        var policy = new AccentPolicy { AccentState = state, AccentFlags = 2, GradientColor = gradient };
-        int size = Marshal.SizeOf<AccentPolicy>();
-        IntPtr ptr = Marshal.AllocHGlobal(size);
-        try
-        {
-            Marshal.StructureToPtr(policy, ptr, false);
-            var data = new WindowCompositionAttributeData { Attribute = WCA_ACCENT_POLICY, Data = ptr, SizeOfData = new IntPtr(size) };
-            SetWindowCompositionAttribute(hwnd, ref data);
-        }
-        finally { Marshal.FreeHGlobal(ptr); }
-    }
 }

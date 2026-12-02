@@ -29,14 +29,27 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 /// </summary>
 public static class FloatScheduleMaterialApplier
 {
-    /// <summary>系统是否提供云母背板（仅 Windows 11 build ≥ 22000；Win10 无云母）。</summary>
-    public static bool MicaSupported { get; } =
-        OperatingSystem.IsWindows() && Environment.OSVersion.Version.Build >= 22000;
+    /// <summary>
+    /// 系统是否提供云母背板（仅 Windows 11 build ≥ 22000）。
+    /// 【唯一真相源】直接复用 <see cref="FloatScheduleNativeBackdrop.DwmBackdropSupported"/>，
+    /// 不再另写一份 build ≥ 22000 判定（避免两处能力判定漂移）。
+    /// </summary>
+    public static bool MicaSupported => FloatScheduleNativeBackdrop.DwmBackdropSupported;
+
+    /// <summary>
+    /// Win10（无 DWM 系统背板）上云母 / 亚克力是否走"抓桌面层 + 现有画刷链路"近似。
+    /// 这是 Issue #14 修复的核心分流：Win10 不请求任何系统材质背板（壁纸会消失），
+    /// 改为抓桌面像素交给 BuildMica/BuildAcrylic；Win11 保持系统背板原样。
+    /// 与 MicaSupported 共用同一能力判定，互为反面的材质分支。
+    /// </summary>
+    public static bool NeedsDesktopCapture(int material) =>
+        (material == 1 || material == 2)
+        && OperatingSystem.IsWindows() && !FloatScheduleNativeBackdrop.DwmBackdropSupported;
 
     /// <summary>
     /// 材质在"系统侧"的实际实现：云母在无云母的系统（Win10）上回退为亚克力（2）。
-    /// 实际绘制由 <see cref="FloatScheduleNativeBackdrop"/> 直接调用系统 API 完成
-    /// （Win11：DWM 系统背板；Win10：窗口级亚克力 + 卡片级系统亚克力），不使用自绘背景。
+    /// 实际绘制由 <see cref="FloatScheduleNativeBackdrop"/> 直接调用系统 API 完成（仅 Win11 DWM 系统背板）；
+    /// Win10 的云母 / 亚克力已在调用侧通过 <see cref="NeedsDesktopCapture"/> 短路，不再走这里。
     /// </summary>
     public static int ResolveOsMaterial(int material) =>
         material == 1 && !MicaSupported ? 2 : material;
@@ -107,9 +120,10 @@ public static class FloatScheduleMaterialApplier
                     ? BuildMica(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 1, intensity))
                     : BuildWinUi11Material(card, inner, 1, tint, intensity, cr)
                       ?? BuildCompositionMaterial(inner, cr, 1, tint, intensity)
-                      ?? (MicaSupported
-                          ? BuildOsNativeBackdrop(inner)                          // Win11：DWM 云母，卡片零自绘层
-                          : BuildOsDoubleAcrylic(inner, cr, tint, intensity));    // Win10：双层原生亚克力
+                      ?? BuildOsNativeBackdrop(inner);   // Win11：DWM 云母，卡片零自绘层
+                    // Win10（无 Mica）不会走到 osBackdrop=true 分支：调用侧已用 NeedsDesktopCapture 短路，
+                    //   改走 osBackdrop=false + backdropLayer → BuildMica 画刷链路（Issue #14）。
+                    //   这里不再有 BuildOsDoubleAcrylic 兜底——窗口级亚克力会盖掉桌面壁纸。
                 break;
             case 2: // 亚克力（Avalonia 11.3 合成材质宿主 → CI 的库 → 系统原生材质）
                 card.Background = Brushes.Transparent;
@@ -153,24 +167,6 @@ public static class FloatScheduleMaterialApplier
     // 因此卡片侧**不叠加任何自绘层**：不着色膜、不亮度膜、不噪点、不加描边。
     // 注意：卡片仍保留 Transparent 背景（命中测试需要），内容直接铺在上面。
     private static Control BuildOsNativeBackdrop(Control content) => content;
-
-    // Win10 无云母 → "双重亚克力"：窗口级系统亚克力（AccentPolicy，见 FloatScheduleNativeBackdrop）
-    //   + 卡片级系统亚克力（Avalonia 原生 ExperimentalAcrylicBorder）叠加出更接近云母的不透明度。
-    //   仅这两层原生亚克力，不额外添加高光 / 噪点 / 描边等自定义层。
-    private static Control BuildOsDoubleAcrylic(Control content, CornerRadius cr, Color tint, double intensity)
-    {
-        double it = Math.Clamp(intensity, 0, 1);
-        var mat = new ExperimentalAcrylicMaterial
-        {
-            TintColor = tint,
-            TintOpacity = 0.26 + 0.26 * it,
-            MaterialOpacity = 0.42 + 0.24 * it,
-        };
-        var grid = new Grid();
-        grid.Children.Add(new ExperimentalAcrylicBorder { CornerRadius = cr, Material = mat });
-        grid.Children.Add(content);
-        return grid;
-    }
 
     // Avalonia 11.3：把云母 / 亚克力画进窗口的 WinUI 合成视觉树（与 CI 同思路，见 FloatScheduleWinUi11MaterialHost）。
     // 模糊背板与着色层都在合成视觉里绘制，卡片侧不再叠加任何自绘层。

@@ -573,17 +573,9 @@ public static class FloatScheduleWinUi11MaterialHost
                     FloatScheduleNativeBackdrop.SetHostBackdropBrush(hwnd, true);
                     ownsHostBackdrop = true;
                 }
-                // Win10 的"云母"：系统既没有壁纸笔刷也没有云母背板 → 双重亚克力。
-                //   第一层 = 窗口级亚克力（AccentPolicy，桌面模糊 + 主题着色）；
-                //   第二层 = 卡片级合成亚克力（本宿主，见上方的 blur 视觉）。
-                if (hwnd != IntPtr.Zero && material == 1 && !FloatScheduleNativeBackdrop.DwmBackdropSupported
-                    && FloatScheduleNativeBackdrop.AccentAcrylicSupported)
-                {
-                    uint argb = ((uint)255 << 24) | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
-                    bool dark = (tint.R * 0.299 + tint.G * 0.587 + tint.B * 0.114) / 255.0 < 0.5;
-                    ownsAccentUnderlay =
-                        FloatScheduleNativeBackdrop.Apply(hwnd, 1, dark, argb, intensity, 0) != FloatScheduleNativeBackdrop.ResultNone;
-                }
+                // Issue #14：Win10 的云母 / 亚克力已改走"抓桌面层 + 现有画刷链路"（调用侧用
+                //   NeedsDesktopCapture 短路，根本不会进入本合成宿主），不再叠加窗口级亚克力（会盖掉壁纸）。
+                //   这里不再申请 AccentPolicy 底层；ownsAccentUnderlay 恒 false，清理逻辑保留兼容旧会话。
 
                 var session = new Session(topLevel, card, material, cornerRadius, syncRoot, rootChildren,
                     container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop, ownsAccentUnderlay,
